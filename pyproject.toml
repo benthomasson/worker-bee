@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "worker-bee"
+name = "ftl-worker-bee"
 version = "0.1.0"
 description = "Belief-driven orchestrator for small-context worker bees"
 readme = "README.md"
