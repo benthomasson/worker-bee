@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ftl-worker-bee"
-version = "0.1.0"
+version = "0.2.0"
 description = "Belief-driven orchestrator for small-context worker bees"
 readme = "README.md"
 license = "MIT"
