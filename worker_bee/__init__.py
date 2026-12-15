@@ -1,3 +1,5 @@
 """Worker-Bee: belief-driven orchestrator for small-context worker bees."""
 
-__version__ = "0.2.0"
+from importlib.metadata import version as _pkg_version
+
+__version__ = _pkg_version("ftl-worker-bee")

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 
+from worker_bee import __version__
 from worker_bee.diagnostics import get_logger
 
 logger = get_logger(__name__)
@@ -84,7 +85,7 @@ class McpBeliefStore:
                     "params": {
                         "protocolVersion": "2025-03-26",
                         "capabilities": {},
-                        "clientInfo": {"name": "worker-bee", "version": "0.2.0"},
+                        "clientInfo": {"name": "worker-bee", "version": __version__},
                     },
                 },
             )
