@@ -8,7 +8,9 @@ Covers:
   non-unique old_string, and on write failure preserve the original.
 - NoteStore: _flush is an atomic replace; add/update/delete roll back
   in-memory state on persistence failure so memory stays consistent with
-  disk, and the original notes file is left intact.
+  disk, and the original notes file is left intact. A failure partway
+  through the payload write leaves the existing notes file complete, not
+  truncated and not partially rewritten.
 - Tool wrappers (write_note / update_note / delete_note) surface a
   persistence failure as an error string rather than a misleading success.
 """
@@ -209,6 +211,68 @@ def test_notes_flush_is_atomic_replace(tmp_path):
         store.add(n, name=n)
     lines = [json.loads(l) for l in Path(store.path).read_text().splitlines() if l]
     assert [e["note"] for e in lines] == ["one", "two", "three"]
+
+
+def _force_partial_write_failure(monkeypatch):
+    """Make the payload write fail halfway through.
+
+    This is the failure mode the notes file is exposed to if it were
+    truncated and rewritten in place: a short write leaves half a JSONL
+    document behind. Because the payload is written to a temp file and
+    swapped in, the half-written bytes must never reach the notes file.
+    """
+    import os
+
+    real_fdopen = os.fdopen
+
+    class _ShortWriteFile:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._inner.close()
+            return False
+
+        def write(self, text):
+            self._inner.write(text[: max(1, len(text) // 2)])
+            self._inner.flush()
+            raise OSError("simulated short write")
+
+        def flush(self):
+            self._inner.flush()
+
+        def fileno(self):
+            return self._inner.fileno()
+
+    monkeypatch.setattr(
+        os, "fdopen", lambda fd, *a, **k: _ShortWriteFile(real_fdopen(fd, *a, **k))
+    )
+
+
+def test_notes_flush_partial_write_cannot_corrupt_jsonl(tmp_path, monkeypatch):
+    """A failure partway through the flush must not truncate the notes file."""
+    store = _note_store(tmp_path)
+    store.add("one", name="one")
+    store.add("two", name="two")
+    path = Path(store.path)
+    before = path.read_text()
+    memory_before = [dict(e) for e in store._notes]
+
+    _force_partial_write_failure(monkeypatch)
+    with pytest.raises(OSError):
+        store.add("three", name="three")
+
+    assert path.read_text() == before, "notes file must not be left partial"
+    # Still a complete, parseable JSONL document.
+    lines = [json.loads(l) for l in path.read_text().splitlines() if l]
+    assert [e["name"] for e in lines] == ["one", "two"]
+    assert [dict(e) for e in store._notes] == memory_before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.jsonl"], (
+        "no stray tempfiles must be left behind"
+    )
 
 
 def test_notes_add_failure_rolls_back_memory_and_leaves_file_intact(
