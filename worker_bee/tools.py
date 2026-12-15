@@ -1902,7 +1902,7 @@ def _run_command(command):
     elif executable == "grep":
         non_options = [i for i, arg in enumerate(argv[1:], 1) if not arg.startswith("-")]
         path_args = set(non_options[1:])  # first non-option is the pattern
-    elif executable == "python":
+    elif executable in {"python", "python3"}:
         if "-c" in argv or "-" in argv:
             return "Error: inline Python execution is not allowed"
         if "-m" in argv:
