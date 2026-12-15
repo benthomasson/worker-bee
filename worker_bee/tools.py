@@ -800,8 +800,9 @@ _belief_store = BeliefStore()
 # confined to the workspace.
 _read_only_roots: list[Path] = []
 _ALLOWED_COMMANDS = frozenset({
-    "cat", "cargo", "find", "git", "grep", "ls", "python", "pytest", "pwd",
-    "ruff", "uv",
+    "awk", "cat", "cargo", "cut", "diff", "find", "git", "grep", "head",
+    "ls", "python", "python3", "pytest", "pwd", "rm", "ruff", "sed", "sort",
+    "tail", "tee", "tr", "uniq", "uv", "wc", "which",
 })
 
 
@@ -897,7 +898,7 @@ def _landlock_preexec(root: Path, read_paths: tuple[Path, ...] = ()) -> None:
     read_execute = (_LANDLOCK_ACCESS_FS_EXECUTE | _LANDLOCK_ACCESS_FS_READ_FILE |
                     _LANDLOCK_ACCESS_FS_READ_DIR)
     paths = [(root, all_access)]
-    for system_path in ("/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc"):
+    for system_path in ("/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/dev", "/tmp"):
         if os.path.isdir(system_path):
             paths.append((Path(system_path), read_execute))
     # PATH may contain a virtualenv or another project-local installation that
@@ -1735,7 +1736,7 @@ def _glob(pattern, path):
             continue
         if root is None or not resolved.is_file():
             continue
-        if root == _workspace_root:
+        if root == get_workspace_root():
             filtered.append(os.path.relpath(m, path))
         else:
             # Outside the workspace: expose the absolute path so the bee can
@@ -1901,7 +1902,7 @@ def _run_command(command):
     elif executable == "grep":
         non_options = [i for i, arg in enumerate(argv[1:], 1) if not arg.startswith("-")]
         path_args = set(non_options[1:])  # first non-option is the pattern
-    elif executable == "python":
+    elif executable in {"python", "python3"}:
         if "-c" in argv or "-" in argv:
             return "Error: inline Python execution is not allowed"
         if "-m" in argv:
