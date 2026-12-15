@@ -27,6 +27,9 @@ from worker_bee.tools import (
 )
 from worker_bee.llm import TextBlock, ToolUseBlock, format_cost_summary
 from worker_bee.log_retention import cleanup_logs
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
 
 MAX_TURNS = 20
 
@@ -331,6 +334,11 @@ def run_edit_loop(
 
     log = _init_log(log_dir or LOG_DIR, task, model, dry_run)
     session.log_path = str(log["path"])
+    logger.info(
+        "edit session start: model=%s max_turns=%s log=%s",
+        model, max_turns, session.log_path,
+    )
+    logger.debug("edit session task: %s", task)
     print(f"Log: {session.log_path}", file=sys.stderr)
     if read_only_paths:
         listed = read_only_paths if isinstance(read_only_paths, (list, tuple)) else [read_only_paths]
@@ -385,6 +393,7 @@ def run_edit_loop(
             break
         except RuntimeError as e:
             err = str(e)
+            logger.error("edit session turn %d failed: %s", turn, err)
             print(f"\n  Error: {err}", file=sys.stderr)
             _log_event(log, "error", turn=turn, error=err)
             if "no user query" in err.lower() or "context" in err.lower():
@@ -498,6 +507,9 @@ def run_edit_loop(
             _log_event(log, "tool_result", turn=turn,
                        tool=block.name, result=result_text,
                        ok=result_text.ok)
+            logger.debug(
+                "tool_result turn=%d tool=%s ok=%s", turn, block.name, result_text.ok
+            )
             session.steps.append(EditStep(
                 turn=turn, role="tool",
                 tool_name=block.name, tool_result=result_text,
@@ -518,9 +530,14 @@ def run_edit_loop(
         _print_turn_duration(turn_started, session)
 
     if not session.completed and session.turns_used >= max_turns:
+        logger.warning("edit session stopped at max turns (%d)", max_turns)
         print(f"\n  Reached max turns ({max_turns})", file=sys.stderr)
 
     session.duration_seconds = time.monotonic() - session_started
+    logger.info(
+        "edit session end: turns=%d completed=%s duration=%.2fs",
+        session.turns_used, session.completed, session.duration_seconds,
+    )
     _finish_session(log, session)
     return session
 

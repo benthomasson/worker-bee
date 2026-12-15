@@ -21,6 +21,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from worker_bee.workspace import get_workspace_root, set_workspace_root as _configure_workspace_root
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
 
 
 TOOLS = [
@@ -1252,14 +1255,20 @@ def execute_tool(name: str, tool_input: object) -> ToolResult:
     try:
         validation_error = _validate_tool_input(name, tool_input)
         if validation_error:
+            logger.warning("tool input rejected: %s: %s", name, validation_error)
             return ToolResult(
                 f"Invalid input for tool '{name}': {validation_error}", ok=False
             )
-        return _as_tool_result(_execute_tool(name, tool_input), tool_name=name)
+        logger.debug("tool call: %s", name)
+        result = _as_tool_result(_execute_tool(name, tool_input), tool_name=name)
+        if not result.ok:
+            logger.warning("tool failed: %s: %s", name, result[:200])
+        return result
     except Exception as exc:
         # Tool implementations and registry validation both run at an
         # untrusted model-input boundary.  Preserve the string result contract
         # even when a helper/backend raises an operational exception.
+        logger.exception("tool raised: %s", name)
         return ToolResult(f"Error executing tool '{name}': {exc}", ok=False)
 
 

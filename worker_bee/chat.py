@@ -16,6 +16,9 @@ from prompt_toolkit.history import FileHistory
 from pathlib import Path
 
 from worker_bee.editor import run_edit_loop, PROMPT_SYSTEM_PREFIX
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
 
 # Prompt history: shared for the whole process (in-session, up/down arrows)
 # and persisted to a file (across sessions). Lives alongside the other
@@ -136,6 +139,7 @@ def run_chat(
             print("\n  Interrupted.", file=sys.stderr)
         except ValueError as e:
             # e.g. a bad --read-only path; keep the REPL usable.
+            logger.error("chat round %d failed: %s", round_num, e)
             print(f"Error: {e}", file=sys.stderr)
 
         print(f"  Round duration: {time.monotonic() - round_started:.2f}s", file=sys.stderr)

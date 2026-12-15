@@ -1,7 +1,15 @@
 """Command-line interface for worker-bee."""
 
 import argparse
+import logging
 import sys
+
+from worker_bee.diagnostics import configure_logging, get_logger
+
+# Use an explicit name: with ``python -m worker_bee.cli`` this module runs as
+# ``__main__``, and the package's silent-by-default handler would not apply to
+# a ``__main__`` logger.
+logger = get_logger("worker_bee.cli")
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -10,6 +18,18 @@ def _main(argv: list[str] | None = None) -> int:
         description="Belief-driven orchestrator for small-context worker bees",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {_version()}")
+    parser.add_argument(
+        "--log-level",
+        default=None,
+        metavar="LEVEL",
+        help="Enable diagnostic logging at LEVEL (DEBUG, INFO, WARNING, ERROR)",
+    )
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        metavar="FILE",
+        help="Write diagnostic log records to FILE instead of stderr",
+    )
 
     subparsers = parser.add_subparsers(dest="command")
 
@@ -148,11 +168,14 @@ def _main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    _configure_diagnostics(args)
     _maybe_configure_mcp(args)
 
     if args.command is None:
         parser.print_help()
         return 0
+
+    logger.debug("command=%s", args.command)
 
     if args.command == "extract":
         from worker_bee.extractor import extract
@@ -374,8 +397,25 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _main(argv)
     except Exception as exc:
+        # Diagnostics never replace the operator-facing error line, but when
+        # logging is enabled they preserve the traceback for post-mortems.
         print(f"Error: {exc}", file=sys.stderr)
+        logger.exception("worker-bee failed: %s", exc)
         return 1
+
+
+def _configure_diagnostics(args) -> None:
+    """Enable module logging when --log-level/--log-file asks for it."""
+    level = configure_logging(
+        getattr(args, "log_level", None),
+        log_file=getattr(args, "log_file", None),
+    )
+    if level is not None:
+        logger.debug(
+            "diagnostic logging enabled (level=%s, destination=%s)",
+            logging.getLevelName(level),
+            getattr(args, "log_file", None) or "stderr",
+        )
 
 
 def _maybe_configure_mcp(args) -> None:

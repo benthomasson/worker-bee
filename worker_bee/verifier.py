@@ -10,7 +10,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from worker_bee.tracer import trace_belief
+from worker_bee.diagnostics import get_logger
 
+logger = get_logger(__name__)
 
 VERIFY_SYSTEM_PROMPT = """\
 You are verifying a belief from a Truth Maintenance System (TMS) against
@@ -169,9 +171,11 @@ def verify_unverified(
 
     if not belief_ids:
         print("No unverified gated beliefs found.", file=sys.stderr)
+        logger.info("verify: no unverified gated beliefs in %s", db_path)
         return []
 
     print(f"Found {len(belief_ids)} unverified gated belief(s) to verify.", file=sys.stderr)
+    logger.info("verify: %d unverified gated belief(s)", len(belief_ids))
     for bid in belief_ids:
         print(f"  - {bid}", file=sys.stderr)
 
@@ -191,11 +195,16 @@ def verify_unverified(
             )
             results.append(result)
         except Exception as e:
+            logger.exception("verify failed for %s: %s", bid, e)
             print(f"  WARN: {bid} failed: {e}", file=sys.stderr)
 
     if not dry_run and results:
         verified = sum(1 for r in results if r.verified)
         not_verified = sum(1 for r in results if r.verified is False)
+        logger.info(
+            "verify: %d verified, %d not verified, %d checked",
+            verified, not_verified, len(results),
+        )
         print(f"\n  Verified {verified}, not verified {not_verified} "
               f"out of {len(results)} checked.", file=sys.stderr)
 
@@ -319,6 +328,10 @@ def verify_belief(
         "VERIFIED" if verify.verified is True
         else "NOT VERIFIED" if verify.verified is False
         else "UNDECIDED"
+    )
+    logger.info(
+        "verify result: %s -> %s (confidence=%s)",
+        verify.belief_id, status, verify.confidence or "unknown",
     )
     print(f"\n  Result: {status}", file=sys.stderr)
     print(f"  Evidence: {verify.evidence}", file=sys.stderr)

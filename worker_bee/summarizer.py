@@ -8,6 +8,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from worker_bee.dispatcher import dispatch
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
 
 SUMMARIZE_PROMPT = """\
 You are summarizing a worker-bee session log. The log records what an AI
@@ -39,6 +42,7 @@ def summarize_log(
     """Read a session JSONL log and produce a summary entry."""
     log_path = Path(log_path)
     if not log_path.exists():
+        logger.error("summarize: log file not found: %s", log_path)
         print(f"Log file not found: {log_path}", file=sys.stderr)
         return None
 
@@ -50,6 +54,7 @@ def summarize_log(
                 events.append(json.loads(line))
 
     if not events:
+        logger.warning("summarize: empty log file: %s", log_path)
         print("Empty log file.", file=sys.stderr)
         return None
 
@@ -64,11 +69,13 @@ def summarize_log(
         return None
 
     print(f"Summarizing {log_path.name} ({len(events)} events)...", file=sys.stderr)
+    logger.info("summarize: %s (%d events, model=%s)", log_path.name, len(events), model)
     resp = dispatch(prompt, model=model)
     summary = resp.text
 
     if entry_dir:
         entry_path = _write_entry(summary, events, entry_dir)
+        logger.info("summarize: entry written to %s", entry_path)
         print(f"Entry written: {entry_path}", file=sys.stderr)
 
     return summary

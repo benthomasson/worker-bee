@@ -17,6 +17,10 @@ from worker_bee.llm import (
     reset_last_usage,
 )
 
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
+
 
 DEFAULT_MODEL = "ollama:qwen3.8:27b"
 
@@ -120,8 +124,17 @@ def dispatch(
     """
     _acquire_rate_limit(model)
     reset_last_usage()
-    text = invoke_model(prompt, model=model, timeout=timeout)
+    logger.debug("dispatch: model=%s timeout=%s prompt_chars=%d", model, timeout, len(prompt))
+    try:
+        text = invoke_model(prompt, model=model, timeout=timeout)
+    except Exception:
+        logger.exception("dispatch failed: model=%s", model)
+        raise
     usage = get_last_usage()
+    logger.info(
+        "dispatch complete: model=%s prompt_tokens=%s completion_tokens=%s",
+        model, usage["prompt_tokens"], usage["completion_tokens"],
+    )
     return Response(
         text=text,
         model=model,
@@ -149,6 +162,9 @@ def dispatch_chat(
     _acquire_rate_limit(model)
     provider = create_provider(model)
     send = provider.send
+    logger.debug(
+        "dispatch_chat: model=%s messages=%d tools=%d", model, len(messages), len(tools or [])
+    )
     # Keep the pre-timeout provider API usable for custom providers while
     # forwarding the timeout to providers that implement the shared contract.
     try:
@@ -189,11 +205,18 @@ def dispatch_batch(
     def run_one(issue_prompt):
         issue, prompt = issue_prompt
         last_error = None
-        for _ in range(retries + 1):
+        for attempt in range(retries + 1):
             try:
                 return issue, dispatch(prompt, model=model, timeout=timeout)
             except Exception as exc:
                 last_error = exc
+                logger.warning(
+                    "dispatch_batch attempt %d/%d failed: %s: %s",
+                    attempt + 1, retries + 1, type(exc).__name__, exc,
+                )
+        logger.error(
+            "dispatch_batch giving up: %s: %s", type(last_error).__name__, last_error
+        )
         return issue, Response(
             text="",
             model=model,

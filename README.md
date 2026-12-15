@@ -142,6 +142,23 @@ The `openai:` provider uses the Responses API (not Chat Completions) to support 
 | `--brain` | fix, edit, prompt, chat | Path to local brain reasons.db (read/write, layered over --db) |
 | `--truncate-chars` | fix, edit, prompt, chat | Truncate assistant output to N chars on stderr |
 | `--no-questions` | chat | Disable the ask_user_question tool |
+| `--log-level` | all | Enable diagnostic logging at LEVEL (DEBUG, INFO, WARNING, ERROR) |
+| `--log-file` | all | Write diagnostic log records to FILE instead of stderr |
+
+## Logging
+
+Every module reports through the standard `logging` module under the
+`worker_bee` logger. Logging is silent unless you opt in, so the normal
+operator-facing stdout/stderr output is unchanged:
+
+```
+worker-bee --log-level debug extract path/to/reasons.db
+worker-bee --log-level info --log-file .worker-bee/worker-bee.log verify path/to/reasons.db
+```
+
+`WORKER_BEE_LOG_LEVEL` and `WORKER_BEE_LOG_FILE` provide the same settings
+without flags. Unhandled CLI failures are logged with their traceback, which
+makes a run reconstructable after the fact even though stderr stays terse.
 
 ## Context Window Management
 

@@ -10,6 +10,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from worker_bee.tokens import count_tokens
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
 
 TOKEN_BUDGET = 56_000
 
@@ -45,6 +48,7 @@ def trace_belief(
     conn.close()
 
     if not row:
+        logger.warning("trace: belief not found: %s", belief_id)
         print(f"Belief not found: {belief_id}", file=sys.stderr)
         return TraceResult(
             belief_id=belief_id, belief_text="", source="", summary_text="",
@@ -100,6 +104,10 @@ def trace_belief(
 
     token_count = count_tokens(summary_text) + count_tokens(code_sections)
     print(f"  Content: ~{token_count:,} tokens", file=sys.stderr)
+    logger.info(
+        "trace: belief=%s refs=%d found=%d missing=%d tokens~%d",
+        belief_id, len(code_refs), len(found), len(missing), token_count,
+    )
 
     return TraceResult(
         belief_id=row["id"],

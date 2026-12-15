@@ -24,6 +24,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from worker_bee.workspace import get_workspace_root
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
 
 try:
     from langchain_anthropic import ChatAnthropic
@@ -250,6 +253,9 @@ def _get_langfuse_handler():
             return _langfuse_handler
         if _HAS_LANGFUSE and os.environ.get("LANGFUSE_PUBLIC_KEY"):
             _langfuse_handler = LangfuseCallbackHandler()
+            logger.info("Langfuse tracing enabled")
+        else:
+            logger.debug("Langfuse tracing disabled (no public key or package)")
         _langfuse_checked = True
         return _langfuse_handler
 
@@ -354,6 +360,8 @@ def _invoke_api(prompt: str, model: str, timeout: int = 300) -> str:
             _record_failed_call(model)
         # Keep dependency failures actionable, but normalize every provider
         # failure (including SDK ValueError/RuntimeError) to the public API.
+        if not isinstance(exc, ImportError):
+            logger.exception("API model invocation failed: %s", model)
         if isinstance(exc, ImportError):
             raise
         _normalize_provider_exception(exc, model, timeout)
@@ -393,6 +401,7 @@ def invoke_model(prompt: str, model: str = "claude", timeout: int = 300) -> str:
     binary = cmd[0]
     if not shutil.which(binary):
         _record_failed_call(model)
+        logger.error("model CLI not found in PATH: %s", binary)
         raise FileNotFoundError(f"'{binary}' CLI not found in PATH")
 
     env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
@@ -412,6 +421,9 @@ def invoke_model(prompt: str, model: str = "claude", timeout: int = 300) -> str:
         raise
     if result.returncode != 0:
         _record_failed_call(model)
+        logger.error(
+            "model CLI failed: %s exit=%s: %s", model, result.returncode, result.stderr
+        )
         raise RuntimeError(f"{model} failed: {result.stderr}")
     output = result.stdout
     return _parse_cli_json(output, model)
