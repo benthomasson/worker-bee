@@ -39,6 +39,9 @@ MODULES_WITH_LOGGING = [
 ]
 
 
+ISSUE = {"type": "gated", "belief_id": "b-one", "source": "docs/one.md"}
+
+
 @pytest.fixture(autouse=True)
 def restore_logging(monkeypatch):
     """Keep each test independent of handlers/env configured by a neighbour."""
@@ -46,6 +49,16 @@ def restore_logging(monkeypatch):
     monkeypatch.delenv(LOG_FILE_ENV, raising=False)
     yield
     reset_logging()
+
+
+@pytest.fixture(autouse=True)
+def restore_workspace_root():
+    """The pipeline and the tool layer configure one process-wide workspace."""
+    from worker_bee.workspace import get_workspace_root, set_workspace_root
+
+    previous = get_workspace_root()
+    yield
+    set_workspace_root(previous)
 
 
 @pytest.mark.parametrize("module_name", MODULES_WITH_LOGGING)
@@ -255,3 +268,122 @@ def test_edit_session_records_lifecycle(tmp_path, monkeypatch):
     written = stream.getvalue()
     assert "edit session start" in written
     assert "edit session end" in written
+
+
+def test_run_pipeline_logs_lifecycle(tmp_path, monkeypatch):
+    import io
+
+    from worker_bee import dispatcher, pipeline
+
+    monkeypatch.setattr(pipeline, "extract", lambda *_args, **_kwargs: [dict(ISSUE)])
+    monkeypatch.setattr(
+        pipeline, "filter_acceptance_gates", lambda *_args, **_kwargs: [dict(ISSUE)]
+    )
+    monkeypatch.setattr(pipeline, "build_prompt", lambda *_args, **_kwargs: "a prompt")
+    monkeypatch.setattr(
+        pipeline, "dispatch_batch",
+        lambda prompts, **_kwargs: [
+            (issue, dispatcher.Response("answer", "fake:model", 3, 4))
+            for issue, _ in prompts
+        ],
+    )
+    stream = io.StringIO()
+    configure_logging("INFO", stream=stream)
+
+    results = pipeline.run_pipeline(
+        str(tmp_path / "brain.db"), model="fake:model",
+        progress_file=tmp_path / "progress.json",
+    )
+
+    assert [result["issue"]["belief_id"] for result in results] == ["b-one"]
+    written = stream.getvalue()
+    assert "pipeline start" in written
+    assert "fake:model" in written
+    assert "pipeline: dispatching 1 of 1 issue(s)" in written
+    assert "pipeline finished: 1 result(s)" in written
+
+
+def test_run_pipeline_logs_dispatch_failure(tmp_path, monkeypatch):
+    import io
+
+    from worker_bee import dispatcher, pipeline
+
+    monkeypatch.setattr(pipeline, "extract", lambda *_args, **_kwargs: [dict(ISSUE)])
+    monkeypatch.setattr(
+        pipeline, "filter_acceptance_gates", lambda *_args, **_kwargs: [dict(ISSUE)]
+    )
+    monkeypatch.setattr(pipeline, "build_prompt", lambda *_args, **_kwargs: "a prompt")
+    monkeypatch.setattr(
+        pipeline, "dispatch_batch",
+        lambda prompts, **_kwargs: [
+            (issue, dispatcher.Response("", "fake:model", 0, 0, error="RuntimeError: nope"))
+            for issue, _ in prompts
+        ],
+    )
+    stream = io.StringIO()
+    configure_logging("INFO", stream=stream)
+
+    pipeline.run_pipeline(
+        str(tmp_path / "brain.db"), model="fake:model",
+        progress_file=tmp_path / "progress.json",
+    )
+
+    written = stream.getvalue()
+    assert "pipeline dispatch failed" in written
+    assert "b-one" in written
+    assert "RuntimeError: nope" in written
+
+
+def test_execute_tool_logs_call_and_failure(tmp_path):
+    import io
+
+    from worker_bee import tools
+
+    tools.set_workspace_root(tmp_path)
+    stream = io.StringIO()
+    configure_logging("DEBUG", stream=stream)
+
+    result = tools.execute_tool("read_file", {"path": "missing.txt"})
+
+    assert result.ok is False
+    written = stream.getvalue()
+    assert "tool call: read_file" in written
+    assert "tool failed: read_file" in written
+
+
+def test_execute_tool_logs_rejected_input(tmp_path):
+    import io
+
+    from worker_bee import tools
+
+    tools.set_workspace_root(tmp_path)
+    stream = io.StringIO()
+    configure_logging("INFO", stream=stream)
+
+    result = tools.execute_tool("read_file", {})
+
+    assert result.ok is False
+    written = stream.getvalue()
+    assert "tool input rejected: read_file" in written
+    assert "missing required field(s): path" in written
+
+
+def test_execute_tool_logs_unexpected_exception(tmp_path, monkeypatch):
+    import io
+
+    from worker_bee import tools
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("backend exploded")
+
+    tools.set_workspace_root(tmp_path)
+    monkeypatch.setattr(tools, "_execute_tool", boom)
+    stream = io.StringIO()
+    configure_logging("INFO", stream=stream)
+
+    result = tools.execute_tool("read_file", {"path": "missing.txt"})
+
+    assert result.ok is False
+    written = stream.getvalue()
+    assert "tool raised: read_file" in written
+    assert "Traceback" in written
