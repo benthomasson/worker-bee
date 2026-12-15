@@ -9,6 +9,9 @@ from pathlib import Path
 
 from worker_bee.editor import run_edit_loop, EditSession
 from worker_bee.tracer import trace_belief, TraceResult
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
 
 
 FIX_TASK_TEMPLATE = """\
@@ -57,8 +60,13 @@ def fix_belief(
     """Fix a verified issue by running a code-editing loop with full context."""
     db_path = Path(db_path)
 
+    logger.info("fix: belief=%s db=%s", belief_id, db_path)
     trace = trace_belief(db_path, belief_id, project_dir=project_dir)
     verify_result = _get_verify_result(str(db_path), belief_id)
+    logger.debug(
+        "fix: trace found %d file(s), verification verdict=%s",
+        len(trace.code_found or []), verify_result.get("verified"),
+    )
 
     if project_dir is None:
         from worker_bee.tracer import _guess_project_dir

@@ -10,6 +10,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from worker_bee.dispatcher import dispatch
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
 
 REVIEW_BATCH_SIZE = 5
 
@@ -103,10 +106,12 @@ def review_unreviewed(
 
     if not rows:
         print("No unreviewed beliefs with sources found.", file=sys.stderr)
+        logger.info("review: no unreviewed beliefs with sources in %s", db_path)
         conn.close()
         return []
 
     print(f"Found {len(rows)} unreviewed belief(s) to review.", file=sys.stderr)
+    logger.info("review: %d unreviewed belief(s)", len(rows))
 
     source_cache: dict[str, str] = {}
     all_results: list[ReviewResult] = []
@@ -161,6 +166,7 @@ def review_unreviewed(
 
         except Exception as e:
             import traceback
+            logger.exception("review batch %d failed: %s", batch_num, e)
             print(f"  WARN: batch {batch_num} failed: {e}", file=sys.stderr)
             traceback.print_exc(file=sys.stderr)
 
@@ -168,6 +174,9 @@ def review_unreviewed(
         total_reviewed = sum(1 for r in all_results)
         total_retracted = sum(1 for r in all_results if not r.accurate and retract_inaccurate)
         print(f"\n  Updated {total_reviewed} belief(s) in reasons.db.", file=sys.stderr)
+        logger.info(
+            "review: updated %d belief(s), retracted %d", total_reviewed, total_retracted
+        )
         if total_retracted:
             print(f"  Retracted {total_retracted} inaccurate belief(s).", file=sys.stderr)
 

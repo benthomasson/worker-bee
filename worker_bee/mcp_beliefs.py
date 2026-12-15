@@ -8,9 +8,10 @@ the same search_beliefs, show_belief, etc. tools it already knows.
 from __future__ import annotations
 
 import json
-import logging
 
-logger = logging.getLogger(__name__)
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
 
 _REQ_COUNTER = 0
 

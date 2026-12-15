@@ -6,6 +6,10 @@ import stat
 import time
 from pathlib import Path
 
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
+
 DEFAULT_MAX_AGE_DAYS = 30
 DEFAULT_MAX_TOTAL_BYTES = 100 * 1024 * 1024
 
@@ -94,4 +98,9 @@ def cleanup_logs(
             except (FileNotFoundError, OSError):
                 pass
 
+    if deleted:
+        logger.info(
+            "log retention: removed %d file(s) from %s", len(deleted), directory
+        )
+        logger.debug("log retention removed: %s", [str(path) for path in deleted])
     return deleted

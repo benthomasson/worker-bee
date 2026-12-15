@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -16,6 +17,9 @@ from worker_bee.prompter import build_prompt
 from worker_bee.dispatcher import configure_rate_limit, dispatch_batch, Response
 from worker_bee.tools import set_workspace_root
 from worker_bee.workspace import workspace_path
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
 
 
 def run_pipeline(
@@ -59,6 +63,10 @@ def run_pipeline(
         raise ValueError("--dry-run cannot be combined with --progress-file")
     if requests_per_second is not None:
         configure_rate_limit(model, requests_per_second)
+    logger.info(
+        "pipeline start: db=%s model=%s dry_run=%s resume=%s",
+        db_path, model, dry_run, resume,
+    )
     try:
         with _progress_lock(progress_file):
             if progress_file is not None and not resume and Path(progress_file).exists():
@@ -140,11 +148,14 @@ def _run_pipeline(
 
     if not all_prompts:
         print("No issues found.", file=sys.stderr)
+        logger.info("pipeline: no actionable issues found in %s", db_path)
         return []
     if not prompts and progress_path:
+        logger.info("pipeline: all %d issue(s) already completed in checkpoint", len(extracted_issues))
         return [_result_from_saved(saved[_issue_key(issue)]) for issue in extracted_issues]
 
     print(f"Found {len(prompts)} issue(s).", file=sys.stderr)
+    logger.info("pipeline: dispatching %d of %d issue(s)", len(prompts), len(all_prompts))
 
     if dry_run:
         from worker_bee.tokens import count_tokens
@@ -177,6 +188,10 @@ def _run_pipeline(
             responses.append((issue, response))
     for (issue, prompt), (_, resp) in zip(prompts, responses):
         if resp.error:
+            logger.error(
+                "pipeline dispatch failed: [%s] %s: %s",
+                issue.get("type"), issue.get("belief_id"), resp.error,
+            )
             print(f"\nDispatch failed: [{issue['type']}] {issue['belief_id']}: {resp.error}", file=sys.stderr)
         print(f"\n{'='*60}")
         print(f"Issue: [{issue['type']}] {issue['belief_id']}")
@@ -197,6 +212,7 @@ def _run_pipeline(
                 results.append(current[key])
             elif key in saved:
                 results.append(_result_from_saved(saved[key]))
+    logger.info("pipeline finished: %d result(s)", len(results))
     return results
 
 

@@ -7,6 +7,10 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
+
 
 def extract(db_path: str | Path, *, types: list[str] | None = None) -> list[dict]:
     """Query reasons.db for actionable issues.
@@ -16,6 +20,7 @@ def extract(db_path: str | Path, *, types: list[str] | None = None) -> list[dict
     """
     db_path = Path(db_path)
     if not db_path.exists():
+        logger.error("extract: database not found: %s", db_path)
         raise FileNotFoundError(f"Database not found: {db_path}")
 
     issues: list[dict] = []
@@ -30,6 +35,7 @@ def extract(db_path: str | Path, *, types: list[str] | None = None) -> list[dict
     if "unreviewed" in all_types:
         issues.extend(_find_unreviewed(str(db_path)))
 
+    logger.info("extract: %d issue(s) from %s", len(issues), db_path)
     return issues
 
 
