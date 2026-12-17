@@ -1,11 +1,27 @@
 """Tests for the extractor module."""
 
+import io
 import json
 import sqlite3
 
 import pytest
 
-from worker_bee.extractor import extract, filter_acceptance_gates
+from worker_bee.diagnostics import configure_logging, reset_logging
+
+from worker_bee.extractor import (
+    ACCEPTANCE_GATES_SQL,
+    FIND_GATED_SQL,
+    access_paths,
+    extract,
+    filter_acceptance_gates,
+)
+from worker_bee.query_plan import (
+    QueryPlanStep,
+    assert_uses_index,
+    explain_query_plan,
+    plan_indexes,
+    scanned_tables,
+)
 
 
 @pytest.fixture
@@ -323,3 +339,83 @@ def test_extract_type_filter(reasons_db):
 
     issues = extract(reasons_db, types=["gated"])
     assert len(issues) == 0
+
+
+def test_access_paths_explains_every_extractor_statement(reasons_db):
+    paths = access_paths(reasons_db)
+
+    assert set(paths) == {
+        "acceptance_gates", "gated", "gated_out", "stale", "unreviewed",
+    }
+    for name, steps in paths.items():
+        assert steps, f"{name} produced no query plan"
+        assert all(isinstance(step, QueryPlanStep) for step in steps)
+
+
+def test_acceptance_gate_lookup_searches_the_id_index(reasons_db):
+    conn = sqlite3.connect(str(reasons_db))
+    try:
+        steps = assert_uses_index(
+            conn,
+            ACCEPTANCE_GATES_SQL.format(placeholders="?, ?"),
+            ("node-a", "node-b"),
+            index="sqlite_autoindex_nodes_1",
+        )
+    finally:
+        conn.close()
+
+    assert scanned_tables(steps) == []
+
+
+def test_gated_extraction_joins_on_the_node_id_index(reasons_db):
+    conn = sqlite3.connect(str(reasons_db))
+    try:
+        steps = explain_query_plan(conn, FIND_GATED_SQL)
+    finally:
+        conn.close()
+
+    # The nodes lookup is an index search; the justifications side is read in
+    # rowid order, which the plan reports as a scan of that table (via its
+    # alias).
+    assert scanned_tables(steps) == ["j"]
+    assert "sqlite_autoindex_nodes_1" in plan_indexes(steps)
+
+
+def test_access_paths_missing_db(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        access_paths(tmp_path / "nonexistent.db")
+
+
+def test_extract_reports_access_paths_at_debug(reasons_db):
+    stream = io.StringIO()
+    configure_logging("debug", stream=stream)
+    try:
+        issues = extract(reasons_db)
+    finally:
+        reset_logging()
+
+    assert issues == []
+    written = stream.getvalue()
+    assert "access path" in written
+    assert "SCAN nodes" in written or "SEARCH nodes" in written
+
+
+def test_extract_survives_partial_database_at_debug(tmp_path):
+    """A missing table must not turn the access-path diagnostic into a failure."""
+    db_path = tmp_path / "partial.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE nodes (id TEXT, text TEXT, source TEXT, truth_value TEXT, "
+        "created_at TEXT, reviewed_at TEXT)"
+    )
+    conn.close()
+
+    stream = io.StringIO()
+    configure_logging("debug", stream=stream)
+    try:
+        issues = extract(db_path, types=["unreviewed"])
+    finally:
+        reset_logging()
+
+    assert issues == []
+    assert "access path unavailable" in stream.getvalue()
