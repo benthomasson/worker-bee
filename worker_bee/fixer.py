@@ -7,6 +7,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from worker_bee import sqlite_utils
 from worker_bee.editor import run_edit_loop, EditSession
 from worker_bee.tracer import trace_belief, TraceResult
 from worker_bee.diagnostics import get_logger
@@ -101,7 +102,7 @@ def fix_belief(
 
 def _get_verify_result(db_path: str, belief_id: str) -> dict:
     """Look up the verify_result from node metadata."""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite_utils.connect(db_path)
     conn.row_factory = sqlite3.Row
     row = conn.execute(
         "SELECT metadata_json FROM nodes WHERE id = ?", (belief_id,),

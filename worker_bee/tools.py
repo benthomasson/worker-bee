@@ -20,6 +20,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from worker_bee import sqlite_utils
 from worker_bee.workspace import get_workspace_root, set_workspace_root as _configure_workspace_root
 from worker_bee.diagnostics import get_logger
 
@@ -729,11 +730,14 @@ class BeliefStore:
             from reasons.storage import Storage
             store = Storage(db_path)
             store.close()
+        # WAL is a property of the database file, so configuring it once here
+        # also covers the connections the reasons API opens for writes.
+        sqlite_utils.connect(db_path).close()
 
     @staticmethod
-    def _get_ids(db_path: str) -> set[str]:
+    def _get_ids(db_path: str, *, read_only: bool = False) -> set[str]:
         import sqlite3
-        conn = sqlite3.connect(db_path)
+        conn = sqlite_utils.connect(db_path, read_only=read_only)
         try:
             return {r[0] for r in conn.execute("SELECT id FROM nodes").fetchall()}
         except sqlite3.OperationalError:
@@ -743,7 +747,9 @@ class BeliefStore:
 
     def _check_id_conflicts(self):
         local_ids = self._get_ids(self.local_path) if self.local_path else set()
-        hive_ids = self._get_ids(self.hive_path) if self.hive_path else set()
+        hive_ids = (
+            self._get_ids(self.hive_path, read_only=True) if self.hive_path else set()
+        )
         overlap = local_ids & hive_ids
         if overlap:
             raise ValueError(f"Belief ID conflict between local and hive: {overlap}")
@@ -775,19 +781,21 @@ class BeliefStore:
     def id_exists_in_hive(self, belief_id: str) -> bool:
         if not self.hive_path:
             return False
-        import sqlite3
-        conn = sqlite3.connect(self.hive_path)
-        row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
-        conn.close()
+        conn = sqlite_utils.connect(self.hive_path, read_only=True)
+        try:
+            row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
+        finally:
+            conn.close()
         return row is not None
 
     def id_exists_in_local(self, belief_id: str) -> bool:
         if not self.local_path:
             return False
-        import sqlite3
-        conn = sqlite3.connect(self.local_path)
-        row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
-        conn.close()
+        conn = sqlite_utils.connect(self.local_path)
+        try:
+            row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
+        finally:
+            conn.close()
         return row is not None
 
 

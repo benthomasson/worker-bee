@@ -7,6 +7,7 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+from worker_bee import sqlite_utils
 from worker_bee.diagnostics import get_logger
 
 logger = get_logger(__name__)
@@ -79,7 +80,7 @@ def filter_acceptance_gates(
     # Keep each query below SQLite's usual host-parameter limit.  This also
     # avoids making acceptance depend on a connection-specific limit.
     batch_size = 900
-    with sqlite3.connect(str(db_path)) as conn:
+    with sqlite_utils.connect(db_path) as conn:
         id_list = list(ids)
         for start in range(0, len(id_list), batch_size):
             batch = id_list[start:start + batch_size]
@@ -104,7 +105,7 @@ def filter_acceptance_gates(
 
 def _find_gated(db_path: str) -> list[dict]:
     """Find nodes that are IN but have an OUT antecedent."""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite_utils.connect(db_path)
     conn.row_factory = sqlite3.Row
     rows = conn.execute("""
         SELECT j.node_id, j.antecedents_json, n.text, n.source
@@ -163,7 +164,7 @@ def _find_gated(db_path: str) -> list[dict]:
 
 def _find_contradictions(db_path: str) -> list[dict]:
     """Find nogoods where all member nodes are still IN."""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite_utils.connect(db_path)
     conn.row_factory = sqlite3.Row
     rows = conn.execute("SELECT id, nodes_json FROM nogoods").fetchall()
 
@@ -195,7 +196,7 @@ def _find_contradictions(db_path: str) -> list[dict]:
 
 def _find_stale(db_path: str) -> list[dict]:
     """Find nodes whose source files may have changed since derivation."""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite_utils.connect(db_path)
     conn.row_factory = sqlite3.Row
     rows = conn.execute("""
         SELECT id, text, source, source_hash, created_at
@@ -227,7 +228,7 @@ def _find_stale(db_path: str) -> list[dict]:
 
 def _find_unreviewed(db_path: str) -> list[dict]:
     """Find derived nodes that haven't been reviewed."""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite_utils.connect(db_path)
     conn.row_factory = sqlite3.Row
     rows = conn.execute("""
         SELECT id, text, source

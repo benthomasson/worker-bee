@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from worker_bee import sqlite_utils
 from worker_bee.dispatcher import dispatch
 from worker_bee.diagnostics import get_logger
 
@@ -88,7 +89,7 @@ def review_unreviewed(
     Returns a list of ReviewResult for each belief reviewed.
     """
     db_path = Path(db_path)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite_utils.connect(db_path)
     conn.row_factory = sqlite3.Row
 
     rows = conn.execute("""
