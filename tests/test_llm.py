@@ -358,6 +358,197 @@ def test_cost_summary_formats_unknown_usage_and_reset_clears_it():
     }
 
 
+def test_api_reads_legacy_token_usage_metadata(monkeypatch):
+    class FakeLLM:
+        def invoke(self, prompt, config):
+            return SimpleNamespace(
+                content="ok",
+                response_metadata={
+                    "token_usage": {"prompt_tokens": 11, "completion_tokens": 5},
+                },
+            )
+
+    monkeypatch.setattr(llm, "_HAS_LANGCHAIN_ANTHROPIC", True)
+    monkeypatch.setattr(llm, "ChatAnthropic", lambda **kwargs: FakeLLM())
+    llm.reset_cost_tracker()
+
+    assert llm._invoke_api("hello", "api:test") == "ok"
+    summary = llm.get_cost_summary()
+    assert summary["input_tokens"] == 11
+    assert summary["output_tokens"] == 5
+    assert summary["usage_unknown_calls"] == 0
+    assert llm.get_last_usage() == {"prompt_tokens": 11, "completion_tokens": 5}
+
+
+def test_api_merges_partial_usage_metadata_sources(monkeypatch):
+    class FakeLLM:
+        def invoke(self, prompt, config):
+            return SimpleNamespace(
+                content="ok",
+                usage_metadata={"input_tokens": 7},
+                response_metadata={"token_usage": {"completion_tokens": 3}},
+            )
+
+    monkeypatch.setattr(llm, "_HAS_LANGCHAIN_ANTHROPIC", True)
+    monkeypatch.setattr(llm, "ChatAnthropic", lambda **kwargs: FakeLLM())
+    llm.reset_cost_tracker()
+
+    assert llm._invoke_api("hello", "api:test") == "ok"
+    summary = llm.get_cost_summary()
+    assert summary["input_tokens"] == 7
+    assert summary["output_tokens"] == 3
+    assert summary["usage_unknown_calls"] == 0
+
+
+def test_api_partial_usage_is_recorded_but_flagged_unknown(monkeypatch):
+    class FakeLLM:
+        def invoke(self, prompt, config):
+            return SimpleNamespace(
+                content="ok",
+                usage_metadata={"input_tokens": 9, "output_tokens": None},
+            )
+
+    monkeypatch.setattr(llm, "_HAS_LANGCHAIN_ANTHROPIC", True)
+    monkeypatch.setattr(llm, "ChatAnthropic", lambda **kwargs: FakeLLM())
+    llm.reset_cost_tracker()
+
+    assert llm._invoke_api("hello", "api:test") == "ok"
+    summary = llm.get_cost_summary()
+    assert summary["input_tokens"] == 9
+    assert summary["output_tokens"] == 0
+    assert summary["usage_unknown_calls"] == 1
+
+
+def test_api_absent_usage_is_unknown(monkeypatch):
+    class FakeLLM:
+        def invoke(self, prompt, config):
+            return SimpleNamespace(content="ok", response_metadata={})
+
+    monkeypatch.setattr(llm, "_HAS_LANGCHAIN_ANTHROPIC", True)
+    monkeypatch.setattr(llm, "ChatAnthropic", lambda **kwargs: FakeLLM())
+    llm.reset_cost_tracker()
+
+    assert llm._invoke_api("hello", "api:test") == "ok"
+    summary = llm.get_cost_summary()
+    assert summary["calls"] == 1
+    assert summary["input_tokens"] == 0
+    assert summary["output_tokens"] == 0
+    assert summary["usage_unknown_calls"] == 1
+
+
+def test_anthropic_usage_includes_cache_tokens():
+    input_tokens, output_tokens, usage_known = llm._anthropic_usage({
+        "input_tokens": 10,
+        "output_tokens": 4,
+        "cache_creation_input_tokens": 100,
+        "cache_read_input_tokens": 200,
+    })
+    assert (input_tokens, output_tokens, usage_known) == (310, 4, True)
+
+
+def test_anthropic_usage_includes_langchain_cache_details():
+    input_tokens, output_tokens, usage_known = llm._anthropic_usage({
+        "input_tokens": 10,
+        "output_tokens": 4,
+        "input_token_details": {"cache_read": 7, "cache_creation": 3},
+    })
+    assert (input_tokens, output_tokens, usage_known) == (20, 4, True)
+
+
+def test_api_usage_metadata_cache_details_are_not_dropped(monkeypatch):
+    class FakeLLM:
+        def invoke(self, prompt, config):
+            return SimpleNamespace(
+                content="ok",
+                usage_metadata={
+                    "input_tokens": 10,
+                    "output_tokens": 4,
+                    "input_token_details": {"cache_read": 7},
+                },
+            )
+
+    monkeypatch.setattr(llm, "_HAS_LANGCHAIN_ANTHROPIC", True)
+    monkeypatch.setattr(llm, "ChatAnthropic", lambda **kwargs: FakeLLM())
+    llm.reset_cost_tracker()
+
+    assert llm._invoke_api("hello", "api:test") == "ok"
+    summary = llm.get_cost_summary()
+    assert summary["input_tokens"] == 17
+    assert summary["output_tokens"] == 4
+    assert summary["usage_unknown_calls"] == 0
+
+
+def test_claude_cli_partial_usage_is_recorded_but_unknown():
+    llm.reset_cost_tracker()
+
+    llm._parse_cli_json('{"result":"ok","usage":{"input_tokens":8}}', "claude")
+
+    summary = llm.get_cost_summary()
+    assert summary["input_tokens"] == 8
+    assert summary["output_tokens"] == 0
+    assert summary["usage_unknown_calls"] == 1
+
+
+def test_gemini_cli_partial_usage_is_recorded_but_unknown():
+    llm.reset_cost_tracker()
+
+    llm._parse_cli_json(
+        '{"response":"ok","stats":{"models":{"main":{"tokens":{"input":6}}}}}',
+        "gemini",
+    )
+
+    summary = llm.get_cost_summary()
+    assert summary["input_tokens"] == 6
+    assert summary["output_tokens"] == 0
+    assert summary["usage_unknown_calls"] == 1
+
+
+def test_openai_usage_accepts_prompt_completion_field_names(monkeypatch):
+    class FakeResponses:
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                output=[],
+                usage=SimpleNamespace(prompt_tokens=13, completion_tokens=2),
+            )
+
+    monkeypatch.setattr(llm, "_HAS_OPENAI", True)
+    monkeypatch.setattr(
+        llm._openai_mod, "OpenAI", lambda: SimpleNamespace(responses=FakeResponses())
+    )
+    llm.reset_cost_tracker()
+
+    assert llm._invoke_openai("hello", "openai:test") == ""
+    summary = llm.get_cost_summary()
+    assert summary["input_tokens"] == 13
+    assert summary["output_tokens"] == 2
+    assert summary["usage_unknown_calls"] == 0
+
+
+def test_openai_missing_usage_is_unknown_not_measured_zero():
+    provider = object.__new__(llm._OpenAIProvider)
+    provider.model = "test"
+    provider.client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **kwargs: SimpleNamespace(output=[]))
+    )
+    llm.reset_cost_tracker()
+
+    provider.send([], "", [])
+    summary = llm.get_cost_summary()
+    assert summary["calls"] == 1
+    assert summary["usage_unknown_calls"] == 1
+
+
+def test_record_cost_ignores_malformed_cost():
+    llm.reset_cost_tracker()
+
+    llm._record_cost("bad", 1, 2, "not-a-cost")
+
+    summary = llm.get_cost_summary()
+    assert summary["total_cost_usd"] == 0.0
+    assert summary["input_tokens"] == 1
+    assert summary["output_tokens"] == 2
+
+
 def test_langfuse_handler_initialization_is_thread_safe(monkeypatch):
     instances = []
     instances_lock = Lock()
