@@ -1,8 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier, Lock
 from types import SimpleNamespace
+import os
 import socket
 import subprocess
+import sys
 import urllib.error
 
 import pytest
@@ -423,7 +426,6 @@ def test_langfuse_handler_constructor_failure_is_caught(monkeypatch):
 
     assert llm._get_langfuse_handler() is None
     assert llm._langfuse_checked is True
-    # The failure is cached: the constructor is not retried.
     assert llm._get_langfuse_handler() is None
     assert len(calls) == 1
 
@@ -454,3 +456,103 @@ def test_invoke_api_succeeds_when_langfuse_handler_construction_fails(monkeypatc
     monkeypatch.setattr(llm, "_record_cost", lambda *args, **kwargs: None)
 
     assert llm._invoke_api("hello", "api:claude-sonnet", timeout=10) == "ok"
+
+
+def test_optional_import_returns_none_for_absent_package(monkeypatch):
+    def missing(name, package=None):
+        raise ImportError(f"No module named '{name}'", name=name)
+
+    monkeypatch.setattr(llm.importlib, "import_module", missing)
+
+    assert llm._optional_import("langchain_anthropic", "ChatAnthropic") is None
+    assert llm._optional_import(
+        "langchain_google_vertexai.model_garden", "ChatAnthropicVertex"
+    ) is None
+
+
+def test_optional_import_surfaces_missing_transitive_dependency(monkeypatch):
+    def broken(name, package=None):
+        raise ImportError(
+            "cannot import name 'Client' from 'anthropic'", name="anthropic"
+        )
+
+    monkeypatch.setattr(llm.importlib, "import_module", broken)
+
+    with pytest.raises(ImportError, match="langchain_anthropic is installed but failed"):
+        llm._optional_import("langchain_anthropic", "ChatAnthropic")
+
+
+def test_optional_import_surfaces_import_error_without_name(monkeypatch):
+    def broken(name, package=None):
+        raise ImportError("something went wrong")
+
+    monkeypatch.setattr(llm.importlib, "import_module", broken)
+
+    with pytest.raises(ImportError, match="is installed but failed to import"):
+        llm._optional_import("openai")
+
+
+def test_optional_import_surfaces_missing_attribute(monkeypatch):
+    monkeypatch.setattr(
+        llm.importlib, "import_module", lambda name, package=None: SimpleNamespace()
+    )
+
+    with pytest.raises(ImportError, match="does not provide 'ChatAnthropic'"):
+        llm._optional_import("langchain_anthropic", "ChatAnthropic")
+
+
+def _run_import_worker_llm(tmp_path, stubs: dict[str, str]) -> subprocess.CompletedProcess:
+    """Import worker_bee.llm in a subprocess with stubbed optional packages."""
+    stub_root = tmp_path / "stubs"
+    for module, source in stubs.items():
+        module_path = stub_root.joinpath(*module.split("."))
+        module_path.mkdir(parents=True, exist_ok=True)
+        (module_path / "__init__.py").write_text(source)
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(stub_root)
+    return subprocess.run(
+        [sys.executable, "-c", "import worker_bee.llm as m; print(m._HAS_LANGCHAIN_ANTHROPIC)"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(Path(__file__).resolve().parents[1]),
+    )
+
+
+def test_import_succeeds_when_optional_packages_are_absent(tmp_path):
+    stubs = {
+        "langchain_anthropic": (
+            "raise ImportError(\"No module named 'langchain_anthropic'\","
+            " name='langchain_anthropic')\n"
+        ),
+        "langchain_google_vertexai": (
+            "raise ImportError(\"No module named 'langchain_google_vertexai'\","
+            " name='langchain_google_vertexai')\n"
+        ),
+        "langfuse": (
+            "raise ImportError(\"No module named 'langfuse'\", name='langfuse')\n"
+        ),
+        "openai": (
+            "raise ImportError(\"No module named 'openai'\", name='openai')\n"
+        ),
+    }
+
+    result = _run_import_worker_llm(tmp_path, stubs)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False"
+
+
+def test_import_fails_loudly_on_broken_optional_dependency(tmp_path):
+    stubs = {
+        "langchain_anthropic": (
+            "raise ImportError(\"cannot import name 'Client' from 'anthropic'\","
+            " name='anthropic')\n"
+        ),
+    }
+
+    result = _run_import_worker_llm(tmp_path, stubs)
+
+    assert result.returncode != 0
+    assert "langchain_anthropic is installed but failed to import" in result.stderr

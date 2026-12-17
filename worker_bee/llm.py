@@ -11,6 +11,7 @@ Cost tracking: CLI models use --output-format json to capture token
 counts and costs. Use get_cost_summary() to retrieve accumulated stats.
 """
 
+import importlib
 import json
 import os
 import shutil
@@ -28,33 +29,50 @@ from worker_bee.diagnostics import get_logger
 
 logger = get_logger(__name__)
 
-try:
-    from langchain_anthropic import ChatAnthropic
-    _HAS_LANGCHAIN_ANTHROPIC = True
-except ImportError:
-    ChatAnthropic = None
-    _HAS_LANGCHAIN_ANTHROPIC = False
 
-try:
-    from langchain_google_vertexai.model_garden import ChatAnthropicVertex
-    _HAS_LANGCHAIN_VERTEX = True
-except ImportError:
-    ChatAnthropicVertex = None
-    _HAS_LANGCHAIN_VERTEX = False
+def _optional_import(module_name: str, attribute: str | None = None):
+    """Import an optional dependency, returning None only if it is absent.
 
-try:
-    from langfuse.langchain import CallbackHandler as LangfuseCallbackHandler
-    _HAS_LANGFUSE = True
-except ImportError:
-    LangfuseCallbackHandler = None
-    _HAS_LANGFUSE = False
+    A missing *optional* package is expected and mapped to ``None``.  Any other
+    import failure (a missing transitive dependency, a version mismatch, a
+    broken installation) is a real configuration error, so it is re-raised with
+    context instead of being silently reported as "package not installed".
+    """
+    try:
+        module = importlib.import_module(module_name)
+        return module if attribute is None else getattr(module, attribute)
+    except ImportError as exc:
+        missing = getattr(exc, "name", None)
+        if isinstance(missing, str) and (
+            missing == module_name or module_name.startswith(missing + ".")
+        ):
+            # The optional package itself is not installed.
+            return None
+        detail = f"{module_name} is installed but failed to import"
+        if attribute is not None:
+            detail += f" (needed: {attribute})"
+        raise ImportError(f"{detail}: {exc}") from exc
+    except AttributeError as exc:
+        raise ImportError(
+            f"{module_name} does not provide {attribute!r}: {exc}"
+        ) from exc
 
-try:
-    import openai as _openai_mod
-    _HAS_OPENAI = True
-except ImportError:
-    _openai_mod = None
-    _HAS_OPENAI = False
+
+ChatAnthropic = _optional_import("langchain_anthropic", "ChatAnthropic")
+_HAS_LANGCHAIN_ANTHROPIC = ChatAnthropic is not None
+
+ChatAnthropicVertex = _optional_import(
+    "langchain_google_vertexai.model_garden", "ChatAnthropicVertex"
+)
+_HAS_LANGCHAIN_VERTEX = ChatAnthropicVertex is not None
+
+LangfuseCallbackHandler = _optional_import(
+    "langfuse.langchain", "CallbackHandler"
+)
+_HAS_LANGFUSE = LangfuseCallbackHandler is not None
+
+_openai_mod = _optional_import("openai")
+_HAS_OPENAI = _openai_mod is not None
 
 
 MODEL_COMMANDS = {
