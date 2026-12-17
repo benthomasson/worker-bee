@@ -125,6 +125,19 @@ def test_run_help_mentions_progress_options(capsys):
     assert "--resume" in output
 
 
+@pytest.mark.parametrize("command", ["edit", "prompt"])
+def test_edit_commands_default_to_no_turn_cap(command):
+    with patch("worker_bee.editor.run_edit_loop") as run:
+        assert main([command, "a task", "--dry-run"]) == 0
+    assert run.call_args.kwargs["max_turns"] == 0
+
+
+def test_edit_command_forwards_explicit_max_turns():
+    with patch("worker_bee.editor.run_edit_loop") as run:
+        assert main(["edit", "a task", "--dry-run", "--max-turns", "7"]) == 0
+    assert run.call_args.kwargs["max_turns"] == 7
+
+
 def test_argparse_errors_keep_status_two():
     with pytest.raises(SystemExit) as exc_info:
         main(["extract"])

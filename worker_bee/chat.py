@@ -66,7 +66,7 @@ When you are done, use add_belief to record any lasting conclusions.
 def run_chat(
     *,
     model: str = "ollama:qwen3.8:27b",
-    max_turns: int = 20,
+    max_turns: int = 0,
     dry_run: bool = False,
     verbose: bool = False,
     confirm: bool = False,

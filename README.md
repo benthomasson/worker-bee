@@ -135,7 +135,7 @@ The `openai:` provider uses the Responses API (not Chat Completions) to support 
 | `--batch-size` | review | Beliefs per LLM call (default: 5) |
 | `--retract` | review | Retract beliefs found inaccurate (TMS cascade) |
 | `--confirm` | fix, edit, prompt, chat | Y/N prompt before each tool call |
-| `--max-turns` | fix, edit, prompt, chat | Max conversation turns (default: 20) |
+| `--max-turns` | fix, edit, prompt, chat | Max conversation turns (0 = unlimited, default: unlimited) |
 | `--num-ctx` | fix, edit, prompt, chat | Ollama context window size (enables context tracking) |
 | `--ctx-limit-pct` | fix, edit, prompt, chat | Stop at this fraction of context window (default: 0.80) |
 | `--db` | edit, prompt, chat | Path to reasons.db (enables belief query tools) |
@@ -163,6 +163,8 @@ makes a run reconstructable after the fact even though stderr stays terse.
 ## Context Window Management
 
 The task prompt is placed in the system message so Ollama preserves it when evicting old messages. Context usage is tracked each turn and the session stops at 80% capacity to prevent overflow.
+
+Edit sessions have no turn cap by default, so long multi-file refactorings are not cut short. Pass `--max-turns N` for a hard bound.
 
 Memory tools (`list_memory`, `retrieve_memory`, `write_note`) let the model page through evicted tool call results and keep scratch notes that survive context eviction.
 
