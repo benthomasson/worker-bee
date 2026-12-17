@@ -8,6 +8,8 @@ and API-based providers via 'api:<model>', 'vertex:<model>', and
 CLI-based models pipe prompts to stdin and read responses from stdout.
 One-shot API invocations (_invoke_api, _invoke_openai) go through
 LangChain adapters or the OpenAI SDK, with optional Langfuse tracing.
+CLI-based models cannot consume a LangChain callback handler, so their
+calls are reported to Langfuse through the Langfuse SDK instead.
 
 Multi-turn tool-use conversations use create_provider(), which returns a
 provider with a send() method returning a ChatResponse: _AnthropicProvider
@@ -192,6 +194,10 @@ MODEL_COMMANDS = {
 _langfuse_handler = None
 _langfuse_checked = False
 _langfuse_lock = threading.Lock()
+
+_langfuse_client = None
+_langfuse_client_checked = False
+_langfuse_client_lock = threading.Lock()
 
 _cost_lock = threading.Lock()
 _last_usage: ContextVar[dict[str, int]] = ContextVar(
@@ -394,6 +400,69 @@ def _get_langfuse_handler():
         return _langfuse_handler
 
 
+def _get_langfuse_client():
+    """Return a cached Langfuse SDK client for tracing non-LangChain calls.
+
+    CLI models run as subprocesses (or raw HTTP for Ollama) and never pass
+    through a LangChain Runnable, so the callback handler used by
+    _invoke_api cannot observe them.  They are recorded through the Langfuse
+    SDK instead.  Enablement follows the same gate as the callback handler so
+    CLI and API tracing switch on together.
+    """
+    global _langfuse_client, _langfuse_client_checked
+    with _langfuse_client_lock:
+        if _langfuse_client_checked:
+            return _langfuse_client
+        _langfuse_client_checked = True
+        if not _get_langfuse_handler():
+            return None
+        try:
+            from langfuse import Langfuse
+            _langfuse_client = Langfuse()
+        except Exception:
+            logger.warning("Langfuse client unavailable for CLI tracing", exc_info=True)
+            _langfuse_client = None
+        return _langfuse_client
+
+
+def _trace_cli_call(model: str, prompt: str, output=None, error=None) -> None:
+    """Record a CLI/Ollama model call as a Langfuse generation.
+
+    Best effort: tracing failures must never break a model invocation.
+    Supports both the Langfuse v3 (start_as_current_generation) and v2
+    (client.trace()) SDK shapes.
+    """
+    try:
+        client = _get_langfuse_client()
+        if not client:
+            return
+        usage = get_last_usage()
+        usage_details = {
+            "input": usage.get("prompt_tokens", 0),
+            "output": usage.get("completion_tokens", 0),
+        }
+        metadata = {"provider": "cli", "model": model}
+        end_fields = {"output": output}
+        if error is not None:
+            end_fields["level"] = "ERROR"
+            end_fields["status_message"] = str(error)
+
+        if hasattr(client, "start_as_current_generation"):
+            with client.start_as_current_generation(
+                name=model, model=model, input=prompt, metadata=metadata,
+            ) as generation:
+                generation.update(usage_details=usage_details, **end_fields)
+            return
+
+        trace = client.trace(name=model, metadata=metadata)
+        generation = trace.generation(
+            name=model, model=model, input=prompt, metadata=metadata,
+        )
+        generation.end(usage=usage_details, **end_fields)
+    except Exception:
+        logger.debug("Langfuse CLI tracing failed for %s", model, exc_info=True)
+
+
 def resolve_model_cmd(model: str) -> list[str]:
     """Resolve a model name to a CLI command list.
 
@@ -538,7 +607,9 @@ def invoke_model(prompt: str, model: str = "claude", timeout: int = 300) -> str:
     if not shutil.which(binary):
         _record_failed_call(model)
         logger.error("model CLI not found in PATH: %s", binary)
-        raise FileNotFoundError(f"'{binary}' CLI not found in PATH")
+        error = FileNotFoundError(f"'{binary}' CLI not found in PATH")
+        _trace_cli_call(model, prompt, error=error)
+        raise error
 
     env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
 
@@ -552,17 +623,22 @@ def invoke_model(prompt: str, model: str = "claude", timeout: int = 300) -> str:
             env=env,
             cwd=get_workspace_root(),
         )
-    except Exception:
+    except Exception as exc:
         _record_failed_call(model)
+        _trace_cli_call(model, prompt, error=exc)
         raise
     if result.returncode != 0:
         _record_failed_call(model)
         logger.error(
             "model CLI failed: %s exit=%s: %s", model, result.returncode, result.stderr
         )
-        raise RuntimeError(f"{model} failed: {result.stderr}")
+        error = RuntimeError(f"{model} failed: {result.stderr}")
+        _trace_cli_call(model, prompt, error=error)
+        raise error
     output = result.stdout
-    return _parse_cli_json(output, model)
+    text = _parse_cli_json(output, model)
+    _trace_cli_call(model, prompt, output=text)
+    return text
 
 
 def _invoke_openai(prompt: str, model: str, timeout: int = 300) -> str:
@@ -610,7 +686,22 @@ def _invoke_openai(prompt: str, model: str, timeout: int = 300) -> str:
 
 
 def _invoke_ollama(prompt: str, model: str, timeout: int = 300) -> str:
-    """Invoke an Ollama model via HTTP API. Respects OLLAMA_HOST."""
+    """Invoke an Ollama model via HTTP API. Respects OLLAMA_HOST.
+
+    Traced through the Langfuse SDK because the raw HTTP call never passes
+    through a LangChain Runnable that could consume the callback handler.
+    """
+    try:
+        text = _invoke_ollama_request(prompt, model, timeout)
+    except Exception as exc:
+        _trace_cli_call(model, prompt, error=exc)
+        raise
+    _trace_cli_call(model, prompt, output=text)
+    return text
+
+
+def _invoke_ollama_request(prompt: str, model: str, timeout: int = 300) -> str:
+    """Perform the Ollama HTTP request and return the response text."""
     ollama_model = model.split(":", 1)[1]
     base_url = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
 

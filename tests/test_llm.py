@@ -1,7 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Lock
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import os
 import socket
 import subprocess
@@ -750,3 +750,181 @@ def test_broken_optional_dependency_still_fails_loudly_at_use_time(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "pip install langchain-anthropic" in result.stdout
     assert "failed to import" in result.stdout
+
+
+class FakeGeneration:
+    def __init__(self):
+        self.updates = []
+
+    def update(self, **kwargs):
+        self.updates.append(kwargs)
+
+
+class FakeLangfuseClient:
+    """Minimal Langfuse v3-style client recording generations."""
+
+    def __init__(self):
+        self.generations = []
+
+    def start_as_current_generation(self, **kwargs):
+        generation = FakeGeneration()
+        generation.kwargs = kwargs
+        self.generations.append(generation)
+
+        class Scope:
+            def __enter__(self_inner):
+                return generation
+
+            def __exit__(self_inner, *args):
+                return False
+
+        return Scope()
+
+
+def _enable_fake_langfuse(monkeypatch, client):
+    """Point the Langfuse SDK import and enablement gate at a fake client."""
+    module = ModuleType("langfuse")
+    module.Langfuse = lambda: client
+    monkeypatch.setitem(sys.modules, "langfuse", module)
+    monkeypatch.setattr(llm, "_HAS_LANGFUSE", True)
+    monkeypatch.setattr(llm, "LangfuseCallbackHandler", lambda: object())
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_handler", None)
+    monkeypatch.setattr(llm, "_langfuse_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+
+
+def test_cli_invocation_is_traced_to_langfuse(monkeypatch):
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    class Result:
+        returncode = 0
+        stdout = '{"result": "ok", "usage": {"input_tokens": 2, "output_tokens": 3}}'
+        stderr = ""
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    assert llm.invoke_model("hello", "claude") == "ok"
+
+    assert len(client.generations) == 1
+    generation = client.generations[0]
+    assert generation.kwargs["input"] == "hello"
+    assert generation.kwargs["model"] == "claude"
+    assert generation.updates[-1]["output"] == "ok"
+    assert generation.updates[-1]["usage_details"] == {"input": 2, "output": 3}
+
+
+def test_cli_failure_is_traced_to_langfuse(monkeypatch):
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    class Result:
+        returncode = 1
+        stdout = ""
+        stderr = "boom"
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    with pytest.raises(RuntimeError, match="boom"):
+        llm.invoke_model("hello", "claude")
+
+    assert len(client.generations) == 1
+    assert client.generations[0].updates[-1]["level"] == "ERROR"
+
+
+def test_ollama_invocation_is_traced_to_langfuse(monkeypatch):
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"response":"ok","prompt_eval_count":4,"eval_count":5}'
+
+    monkeypatch.setattr(
+        llm.urllib.request, "urlopen", lambda request, timeout: FakeResponse()
+    )
+
+    assert llm.invoke_model("hello", "ollama:test") == "ok"
+
+    assert len(client.generations) == 1
+    generation = client.generations[0]
+    assert generation.updates[-1]["output"] == "ok"
+    assert generation.updates[-1]["usage_details"] == {"input": 4, "output": 5}
+
+
+def test_cli_tracing_failure_does_not_break_invocation(monkeypatch):
+    class ExplodingClient:
+        def start_as_current_generation(self, **kwargs):
+            raise RuntimeError("langfuse down")
+
+    _enable_fake_langfuse(monkeypatch, ExplodingClient())
+
+    class Result:
+        returncode = 0
+        stdout = '{"result": "ok"}'
+        stderr = ""
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    assert llm.invoke_model("hello", "claude") == "ok"
+
+
+def test_cli_tracing_supports_langfuse_v2_client(monkeypatch):
+    ended = []
+
+    class FakeV2Generation:
+        def end(self, **kwargs):
+            ended.append(kwargs)
+
+    class FakeV2Client:
+        def trace(self, **kwargs):
+            return SimpleNamespace(generation=lambda **kwargs: FakeV2Generation())
+
+    _enable_fake_langfuse(monkeypatch, FakeV2Client())
+
+    class Result:
+        returncode = 0
+        stdout = '{"result": "ok", "usage": {"input_tokens": 1, "output_tokens": 2}}'
+        stderr = ""
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    assert llm.invoke_model("hello", "claude") == "ok"
+    assert ended[-1]["output"] == "ok"
+
+
+def test_cli_invocation_skips_tracing_without_langfuse(monkeypatch):
+    monkeypatch.setattr(llm, "_HAS_LANGFUSE", False)
+    monkeypatch.setattr(llm, "_langfuse_handler", None)
+    monkeypatch.setattr(llm, "_langfuse_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+
+    class Result:
+        returncode = 0
+        stdout = '{"result": "ok"}'
+        stderr = ""
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    assert llm.invoke_model("hello", "claude") == "ok"
+    assert llm._get_langfuse_client() is None
