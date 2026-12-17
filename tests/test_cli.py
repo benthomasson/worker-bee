@@ -44,6 +44,56 @@ def test_verify_batch_forwards_retract_option(argv, expected):
     assert verify.call_args.kwargs["retract_inaccurate"] is expected
 
 
+@pytest.mark.parametrize("argv, target", [
+    (["--verbose", "review", "brain.db"], "worker_bee.reviewer.review_unreviewed"),
+    (["--verbose", "verify", "brain.db", "belief"], "worker_bee.verifier.verify_belief"),
+    (["--verbose", "verify", "brain.db"], "worker_bee.verifier.verify_unverified"),
+    (["--verbose", "fix", "brain.db", "belief"], "worker_bee.fixer.fix_belief"),
+    (["--verbose", "edit", "task"], "worker_bee.editor.run_edit_loop"),
+    (["--verbose", "prompt", "task"], "worker_bee.editor.run_edit_loop"),
+    (["--verbose", "-v", "chat"], "worker_bee.chat.run_chat"),
+])
+def test_verbose_is_a_global_option_forwarded_to_every_command(argv, target):
+    with patch(target) as command:
+        assert main(argv) == 0
+    assert command.call_args.kwargs["verbose"] is True
+
+
+@pytest.mark.parametrize("argv", [
+    ["review", "brain.db"],
+    ["verify", "brain.db", "belief"],
+    ["fix", "brain.db", "belief"],
+    ["edit", "task"],
+    ["prompt", "task"],
+    ["chat"],
+])
+def test_verbose_defaults_to_false(argv):
+    target = {
+        "review": "worker_bee.reviewer.review_unreviewed",
+        "verify": "worker_bee.verifier.verify_belief",
+        "fix": "worker_bee.fixer.fix_belief",
+        "edit": "worker_bee.editor.run_edit_loop",
+        "prompt": "worker_bee.editor.run_edit_loop",
+        "chat": "worker_bee.chat.run_chat",
+    }[argv[0]]
+    with patch(target) as command:
+        assert main(argv) == 0
+    assert command.call_args.kwargs["verbose"] is False
+
+
+def test_verbose_is_registered_once_on_the_top_level_parser(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--help"])
+    assert exc_info.value.code == 0
+    assert "--verbose" in capsys.readouterr().out
+
+    for command in ("review", "verify", "fix", "edit", "prompt", "chat"):
+        with pytest.raises(SystemExit) as exc_info:
+            main([command, "--help"])
+        assert exc_info.value.code == 0
+        assert "--verbose" not in capsys.readouterr().out
+
+
 def test_verify_help_describes_retract_flag(capsys):
     with pytest.raises(SystemExit) as exc_info:
         main(["verify", "--help"])

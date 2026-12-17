@@ -30,6 +30,11 @@ def _main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="Write diagnostic log records to FILE instead of stderr",
     )
+    parser.add_argument(
+        "--verbose", "-v",
+        action="store_true",
+        help="Print full prompts, tool calls, and results",
+    )
 
     subparsers = parser.add_subparsers(dest="command")
 
@@ -42,7 +47,6 @@ def _main(argv: list[str] | None = None) -> int:
     sub_review.add_argument("--batch-size", type=int, default=5, help="Beliefs per LLM call (default: 5)")
     sub_review.add_argument("--limit", type=int, default=None, help="Max beliefs to review")
     sub_review.add_argument("--dry-run", action="store_true", help="Print prompts without dispatching")
-    sub_review.add_argument("--verbose", "-v", action="store_true", help="Print prompts before dispatching")
     sub_review.add_argument("--retract", action="store_true", help="Retract beliefs found to be inaccurate")
 
     sub_trace = subparsers.add_parser("trace", help="Trace a belief back to its source code references")
@@ -59,7 +63,6 @@ def _main(argv: list[str] | None = None) -> int:
     sub_verify.add_argument("--max-turns", type=int, default=20, help="Max tool-use turns for agentic verification")
     sub_verify.add_argument("--num-ctx", type=int, default=None, help="Context window size")
     sub_verify.add_argument("--dry-run", action="store_true", help="Print prompt without dispatching")
-    sub_verify.add_argument("--verbose", "-v", action="store_true", help="Print prompt before dispatching")
     sub_verify.add_argument("--retract", action="store_true",
                             help="Retract beliefs whose verification verdict is negative")
 
@@ -70,7 +73,6 @@ def _main(argv: list[str] | None = None) -> int:
     sub_fix.add_argument("--model", default="ollama:qwen3.8:27b", help="Model to use")
     sub_fix.add_argument("--max-turns", type=int, default=20, help="Max conversation turns (default: 20)")
     sub_fix.add_argument("--dry-run", action="store_true", help="Show the task prompt without running the edit loop")
-    sub_fix.add_argument("--verbose", "-v", action="store_true", help="Print full tool inputs and results")
     sub_fix.add_argument("--confirm", action="store_true", help="Require Y/N confirmation before each tool call")
     sub_fix.add_argument("--num-ctx", type=int, default=65536, help="Context window size in tokens (default: 65536)")
     sub_fix.add_argument("--brain", default=None, help="Path to local brain reasons.db (read/write, layered over --db as hive)")
@@ -90,7 +92,6 @@ def _main(argv: list[str] | None = None) -> int:
     sub_edit.add_argument("--model", default="ollama:qwen3.8:27b", help="Model to use")
     sub_edit.add_argument("--max-turns", type=int, default=20, help="Max conversation turns (default: 20)")
     sub_edit.add_argument("--dry-run", action="store_true", help="Show tool calls without executing them")
-    sub_edit.add_argument("--verbose", "-v", action="store_true", help="Print full tool inputs and results")
     sub_edit.add_argument("--confirm", action="store_true", help="Require Y/N confirmation before each tool call")
     sub_edit.add_argument("--num-ctx", type=int, default=65536, help="Context window size in tokens (default: 65536)")
     sub_edit.add_argument("--db", default=None, help="Path to reasons.db (enables belief query tools)")
@@ -113,7 +114,6 @@ def _main(argv: list[str] | None = None) -> int:
     sub_prompt.add_argument("--model", default="ollama:qwen3.8:27b", help="Model to use")
     sub_prompt.add_argument("--max-turns", type=int, default=20, help="Max conversation turns (default: 20)")
     sub_prompt.add_argument("--dry-run", action="store_true", help="Show tool calls without executing them")
-    sub_prompt.add_argument("--verbose", "-v", action="store_true", help="Print full tool inputs and results")
     sub_prompt.add_argument("--confirm", action="store_true", help="Require Y/N confirmation before each tool call")
     sub_prompt.add_argument("--num-ctx", type=int, default=65536, help="Context window size in tokens (default: 65536)")
     sub_prompt.add_argument("--entry-dir", default=".worker-bee/entries", help="Directory for the bee to write its summary entry (default: .worker-bee/entries/)")
@@ -133,7 +133,6 @@ def _main(argv: list[str] | None = None) -> int:
     sub_chat.add_argument("--model", default="ollama:qwen3.8:27b", help="Model to use")
     sub_chat.add_argument("--max-turns", type=int, default=20, help="Max turns per prompt (default: 20)")
     sub_chat.add_argument("--dry-run", action="store_true", help="Show tool calls without executing them")
-    sub_chat.add_argument("--verbose", "-v", action="store_true", help="Print full tool inputs and results")
     sub_chat.add_argument("--confirm", action="store_true", help="Require Y/N confirmation before each tool call")
     sub_chat.add_argument("--num-ctx", type=int, default=65536, help="Context window size in tokens (default: 65536)")
     sub_chat.add_argument("--truncate-chars", type=int, default=None, help="Truncate assistant output to N chars on stderr (default: no truncation)")

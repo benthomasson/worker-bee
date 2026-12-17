@@ -55,10 +55,9 @@ worker-bee verify path/to/reasons.db belief-id          # single belief
 ### Fix a verified issue via code-editing loop
 
 ```
-worker-bee fix path/to/reasons.db belief-id \
+worker-bee --verbose fix path/to/reasons.db belief-id \
   --model ollama:qwen-64k:latest \
-  --num-ctx 65536 \
-  --verbose
+  --num-ctx 65536
 ```
 
 ### Standalone code editing (no belief database needed)
@@ -130,7 +129,7 @@ The `openai:` provider uses the Responses API (not Chat Completions) to support 
 |------|----------|-------------|
 | `--model` | all | Model string (see table above) |
 | `--dry-run` | all | Show prompts/tool calls without executing |
-| `--verbose` | all | Print full prompts, tool calls, and token counts |
+| `--verbose` | all | Print full prompts, tool calls, and token counts (global flag: place it before the subcommand) |
 | `--limit` | review, verify | Max beliefs to process |
 | `--batch-size` | review | Beliefs per LLM call (default: 5) |
 | `--retract` | review | Retract beliefs found inaccurate (TMS cascade) |
