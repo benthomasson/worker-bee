@@ -214,3 +214,35 @@ def test_trace_missing_belief(trace_db):
     assert result.belief_id == "nonexistent"
     assert result.belief_text == ""
     assert result.code_refs == []
+
+
+def test_trace_bootstraps_uninitialized_db(tmp_path):
+    """Tracing against an empty db bootstraps the schema instead of raising."""
+    from worker_bee.tracer import trace_belief
+
+    db_path = tmp_path / "reasons.db"
+    db_path.touch()
+
+    result = trace_belief(db_path, "some-belief")
+
+    assert result.belief_id == "some-belief"
+    assert result.belief_text == ""
+    assert result.code_refs == []
+
+    conn = sqlite3.connect(str(db_path))
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    conn.close()
+    assert "nodes" in tables
+
+
+def test_trace_missing_db_fails_fast(tmp_path):
+    """A mistyped path must not silently become a new empty database."""
+    from worker_bee.tracer import trace_belief
+
+    db_path = tmp_path / "nonexistent.db"
+    with pytest.raises(FileNotFoundError):
+        trace_belief(db_path, "some-belief")
+    assert not db_path.exists()

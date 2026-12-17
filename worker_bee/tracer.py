@@ -11,6 +11,7 @@ from pathlib import Path
 
 from worker_bee.tokens import count_tokens
 from worker_bee.diagnostics import get_logger
+from worker_bee.schema import ensure_schema
 
 logger = get_logger(__name__)
 
@@ -38,6 +39,7 @@ def trace_belief(
 ) -> TraceResult:
     """Look up a belief, read its source summary, and load referenced code files."""
     db_path = Path(db_path)
+    ensure_schema(db_path)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
 

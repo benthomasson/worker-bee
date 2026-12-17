@@ -63,6 +63,77 @@ def test_extract_missing_db(tmp_path):
         extract(tmp_path / "nonexistent.db")
 
 
+def test_extract_bootstraps_schema_of_uninitialized_db(tmp_path):
+    """A freshly touched db (e.g. a new brain.db) must not fail with no such table."""
+    db_path = tmp_path / "reasons.db"
+    db_path.touch()
+
+    assert extract(db_path) == []
+
+    conn = sqlite3.connect(str(db_path))
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    conn.close()
+    assert {"nodes", "justifications", "nogoods"} <= tables
+
+
+def test_extract_works_on_bootstrapped_schema(tmp_path):
+    db_path = tmp_path / "reasons.db"
+    db_path.touch()
+    extract(db_path)  # bootstrap
+
+    conn = sqlite3.connect(str(db_path))
+    conn.executemany(
+        "INSERT INTO nodes (id, text, truth_value) VALUES (?, ?, ?)",
+        [("node-a", "Node A", "IN"), ("node-b", "Node B", "OUT")],
+    )
+    conn.execute(
+        "INSERT INTO justifications (node_id, type, antecedents_json) VALUES (?, ?, ?)",
+        ("node-a", "SL", json.dumps(["node-b"])),
+    )
+    conn.commit()
+    conn.close()
+
+    issues = extract(db_path, types=["gated"])
+    assert [issue["belief_id"] for issue in issues] == ["node-a"]
+
+
+def test_extract_migrates_partial_schema(tmp_path):
+    """A db with only a nodes table gets the missing tables added by ftl-reasons."""
+    db_path = tmp_path / "brain.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE nodes (id TEXT, text TEXT, truth_value TEXT, source TEXT, "
+        "source_hash TEXT, created_at TEXT, reviewed_at TEXT, verified_at TEXT)"
+    )
+    conn.commit()
+    conn.close()
+
+    assert extract(db_path) == []
+
+    conn = sqlite3.connect(str(db_path))
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    conn.close()
+    assert {"justifications", "nogoods"} <= tables
+
+
+def test_filter_acceptance_gates_bootstraps_schema(tmp_path):
+    db_path = tmp_path / "reasons.db"
+    db_path.touch()
+    issues = [{"belief_id": "node-a"}]
+
+    assert filter_acceptance_gates(db_path, issues) == []
+
+    conn = sqlite3.connect(str(db_path))
+    assert conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 0
+    conn.close()
+
+
 def test_extract_gated(reasons_db):
     conn = sqlite3.connect(str(reasons_db))
     conn.execute(
