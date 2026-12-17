@@ -55,6 +55,28 @@ def test_execute_tool_rejects_non_object_input():
     assert "input must be an object" in result
 
 
+def test_validate_tool_input_accepts_explicit_schema():
+    """Callers can validate against the schema they advertised, even for a
+    tool name the registry does not know about."""
+    schema = {
+        "type": "object",
+        "properties": {"mode": {"type": "string", "enum": ["fast", "safe"]}},
+        "required": ["mode"],
+    }
+
+    assert tools._validate_tool_input("unregistered-tool", {"mode": "reckless"}) is None
+    assert tools.validate_tool_input(
+        "unregistered-tool", {"mode": "reckless"}, schema
+    ) is not None
+    assert "must be one of: fast, safe" in tools.validate_tool_input(
+        "unregistered-tool", {"mode": "reckless"}, schema
+    )
+    assert tools.validate_tool_input("unregistered-tool", {"mode": "safe"}, schema) is None
+    assert "missing required field(s): mode" in tools.validate_tool_input(
+        "unregistered-tool", {}, schema
+    )
+
+
 def test_all_advertised_tool_schemas_validate_required_fields_and_types():
     for tool in tools.TOOLS + tools.CHAT_TOOLS + tools.BELIEF_TOOLS:
         schema = tool["input_schema"]

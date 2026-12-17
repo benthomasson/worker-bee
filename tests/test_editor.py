@@ -273,3 +273,97 @@ def test_init_log_survives_retention_failure(tmp_path, monkeypatch):
     log = editor._init_log(tmp_path, "task", "model", False)
     log["file"].close()
     assert log["path"].exists()
+
+
+def _run_single_tool_turn(tmp_path, monkeypatch, block, **kwargs):
+    """Run two turns: one tool call, then a text-only finish."""
+    responses = iter([
+        ChatResponse(content=[block], stop_reason="tool_use"),
+        ChatResponse(content=[TextBlock("done")], stop_reason="end_turn"),
+    ])
+
+    def fake_dispatch(messages, **kw):
+        return next(responses)
+
+    monkeypatch.setattr(editor, "dispatch_chat", fake_dispatch)
+    return editor.run_edit_loop(
+        "test", model="test", max_turns=2, log_dir=tmp_path,
+        workspace_root=tmp_path, **kwargs
+    )
+
+
+def test_run_edit_loop_validates_tool_input_before_dispatch(tmp_path, monkeypatch):
+    dispatched = []
+    monkeypatch.setattr(
+        editor, "execute_tool",
+        lambda name, tool_input: dispatched.append((name, tool_input)),
+    )
+
+    session = _run_single_tool_turn(
+        tmp_path, monkeypatch,
+        ToolUseBlock("tool-1", "read_file", {"path": 42}),
+    )
+
+    assert dispatched == []
+    tool_steps = [step for step in session.steps if step.role == "tool"]
+    assert len(tool_steps) == 1
+    result = tool_steps[0].tool_result
+    assert result.ok is False
+    assert "Invalid input for tool 'read_file'" in result
+    assert "field 'path' must be string" in result
+
+    log_records = [
+        json.loads(line) for line in Path(session.log_path).read_text().splitlines()
+    ]
+    tool_events = [record for record in log_records if record["event"] == "tool_result"]
+    assert len(tool_events) == 1
+    assert tool_events[0]["ok"] is False
+
+
+def test_run_edit_loop_validates_against_advertised_custom_schema(tmp_path, monkeypatch):
+    dispatched = []
+    monkeypatch.setattr(
+        editor, "execute_tool",
+        lambda name, tool_input: dispatched.append((name, tool_input)),
+    )
+    custom_tools = [{
+        "name": "custom_probe",
+        "description": "probe",
+        "input_schema": {
+            "type": "object",
+            "properties": {"mode": {"type": "string", "enum": ["fast", "safe"]}},
+            "required": ["mode"],
+        },
+    }]
+
+    session = _run_single_tool_turn(
+        tmp_path, monkeypatch,
+        ToolUseBlock("tool-1", "custom_probe", {"mode": "reckless"}),
+        custom_tools=custom_tools,
+    )
+
+    # The registry has no schema for custom_probe, so only the schema
+    # advertised to the provider this session can reject the call.
+    assert dispatched == []
+    tool_steps = [step for step in session.steps if step.role == "tool"]
+    assert len(tool_steps) == 1
+    result = tool_steps[0].tool_result
+    assert result.ok is False
+    assert "Invalid input for tool 'custom_probe'" in result
+    assert "must be one of: fast, safe" in result
+
+
+def test_run_edit_loop_dispatches_schema_valid_tool_input(tmp_path, monkeypatch):
+    dispatched = []
+    monkeypatch.setattr(
+        editor, "execute_tool",
+        lambda name, tool_input: dispatched.append((name, tool_input)) or "ok",
+    )
+
+    _run_single_tool_turn(
+        tmp_path, monkeypatch,
+        ToolUseBlock("tool-1", "read_file", {"path": "notes.txt"}),
+    )
+
+    assert dispatched == [("read_file", {"path": "notes.txt"})]
+

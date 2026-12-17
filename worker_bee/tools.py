@@ -1463,9 +1463,16 @@ def _validate_schema_value(value: object, schema: dict, field: str) -> str | Non
     return None
 
 
-def _validate_tool_input(name: str, tool_input: object) -> str | None:
-    """Return a concise validation error, or ``None`` for valid input."""
-    schema = _tool_schemas().get(name)
+def validate_tool_input(name: str, tool_input: object,
+                        schema: dict | None = None) -> str | None:
+    """Return a concise validation error, or ``None`` for valid input.
+
+    ``schema`` lets a caller validate against the exact schema it advertised
+    to the provider for this session.  When it is ``None`` the registry schema
+    for ``name`` is used, so an unadvertised tool name is not rejected here.
+    """
+    if schema is None:
+        schema = _tool_schemas().get(name)
     if schema is None:
         return None
     if not isinstance(tool_input, dict):
@@ -1482,10 +1489,15 @@ def _validate_tool_input(name: str, tool_input: object) -> str | None:
     return None
 
 
+def _validate_tool_input(name: str, tool_input: object) -> str | None:
+    """Registry-schema validation helper (kept for existing callers)."""
+    return validate_tool_input(name, tool_input)
+
+
 def execute_tool(name: str, tool_input: object) -> ToolResult:
     """Validate and execute a tool with an explicitly classified result."""
     try:
-        validation_error = _validate_tool_input(name, tool_input)
+        validation_error = validate_tool_input(name, tool_input)
         if validation_error:
             logger.warning("tool input rejected: %s: %s", name, validation_error)
             return ToolResult(
