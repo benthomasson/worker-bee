@@ -1672,6 +1672,12 @@ def _edit_file(path, old_string, new_string):
         return f"Error editing file: {e}"
 
 
+# Hidden directories grep may still traverse.  Worker-bee keeps its own
+# project state (persistent notes, logs) under .worker-bee/, so those
+# artifacts must stay searchable even though dot-directories are pruned.
+GREP_TRAVERSABLE_HIDDEN_DIRS = {".worker-bee"}
+
+
 def _grep(pattern, path):
     try:
         regex = re.compile(pattern)
@@ -1710,7 +1716,7 @@ def _grep(pattern, path):
             dirs[:] = [
                 d for d in dirs
                 if d not in skip
-                and not d.startswith(".")
+                and (not d.startswith(".") or d in GREP_TRAVERSABLE_HIDDEN_DIRS)
                 and not Path(root, d).is_symlink()
             ]
             for filename in files:

@@ -515,6 +515,28 @@ def test_grep_does_not_traverse_directory_symlinks(tmp_path):
     assert result == "No matches found"
 
 
+def test_grep_searches_worker_bee_state_dir(tmp_path):
+    tools.set_workspace_root(tmp_path)
+    notes_dir = tmp_path / ".worker-bee"
+    notes_dir.mkdir()
+    (notes_dir / "notes.jsonl").write_text('{"note": "a needle in the notes"}\n')
+
+    result = tools.execute_tool("grep", {"pattern": "needle"})
+
+    assert ".worker-bee/notes.jsonl:1:" in result
+
+
+def test_grep_still_prunes_other_hidden_directories(tmp_path):
+    tools.set_workspace_root(tmp_path)
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("a needle in git config\n")
+
+    result = tools.execute_tool("grep", {"pattern": "needle"})
+
+    assert result == "No matches found"
+
+
 def test_grep_reads_file_symlink_into_read_only_root(tmp_path):
     tools.set_workspace_root(tmp_path)
     readonly = tmp_path.parent / "readonly"
