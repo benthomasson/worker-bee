@@ -166,7 +166,7 @@ The task prompt is placed in the system message so Ollama preserves it when evic
 
 Memory tools (`list_memory`, `retrieve_memory`, `write_note`) let the model page through evicted tool call results and keep scratch notes that survive context eviction.
 
-Persistent notes (`.worker-bee/notes.jsonl`) survive across sessions. The bee reads them at the start of each task via `list_notes` and records findings as it works.
+Persistent notes (`.worker-bee/notes.jsonl`) survive across sessions. The bee reads them at the start of each task via `list_notes` and records findings as it works. Each line is one note record validated against `NOTE_RECORD_SCHEMA` in `worker_bee/tools.py` (`schema_version`, `ts`, `name`, `note`); malformed lines are skipped with a warning instead of being loaded as notes.
 
 ## Requirements
 

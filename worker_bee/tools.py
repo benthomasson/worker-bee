@@ -554,6 +554,139 @@ MAX_READ_LINES = 500
 DEFAULT_NOTES_PATH = ".worker-bee/notes.jsonl"
 MAX_PERSISTENT_NOTES = 100  # cap the persisted note history; oldest are rotated out
 
+# Version of the on-disk record shape for `.worker-bee/notes.jsonl`.  Kept
+# explicit so readers can reject records written by an incompatible writer
+# instead of silently misinterpreting them.
+NOTE_SCHEMA_VERSION = 1
+
+# Declarative schema for a single `.worker-bee/notes.jsonl` record.  This is
+# the authoritative description of the persisted format: one JSON object per
+# line holding the note text, the identity/name it is addressed by, and the
+# timestamp of its last write.
+NOTE_RECORD_SCHEMA: dict = {
+    "type": "object",
+    "required": ["note"],
+    "additionalProperties": True,
+    "properties": {
+        "schema_version": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": NOTE_SCHEMA_VERSION,
+        },
+        # Writers always emit a kebab-case slug; readers additionally accept
+        # legacy names as long as they stay whitespace-free and addressable.
+        "name": {"type": "string", "minLength": 1,
+                 "pattern": r"^[A-Za-z0-9._-]+$"},
+        "note": {"type": "string", "minLength": 1},
+        # A `format: date-time` annotation is not enforced by every JSON Schema
+        # implementation, so the shape is pinned with an explicit pattern that
+        # also permits an absent timestamp (legacy records have none);
+        # `_parse_note_timestamp` performs the authoritative parse.
+        "ts": {"type": "string",
+               "pattern": r"^$|^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"},
+    },
+}
+
+_NOTE_NAME_RE = re.compile(NOTE_RECORD_SCHEMA["properties"]["name"]["pattern"])
+
+
+class NoteSchemaError(ValueError):
+    """Raised when a notes record does not satisfy ``NOTE_RECORD_SCHEMA``."""
+
+
+def _slugify_note_name(text: str) -> str:
+    """Derive a kebab-case note name from arbitrary text."""
+    slug = text.lower().strip()
+    slug = re.sub(r"[^a-z0-9]+", "-", slug)
+    slug = slug.strip("-")
+    return slug[:60] or "note"
+
+
+def _coerce_note_name(name) -> str:
+    """Return a valid, addressable note name for ``name``.
+
+    Writers get a kebab-case slug.  Readers must not lose the identity of an
+    existing note, so a name that is merely non-canonical (e.g. ``Plan 1``) is
+    repaired by replacing whitespace rather than being re-slugified from the
+    note text.
+    """
+    if not isinstance(name, str) or not name.strip():
+        return ""
+    candidate = name.strip()
+    if _NOTE_NAME_RE.match(candidate):
+        return candidate
+    repaired = re.sub(r"[^A-Za-z0-9._-]+", "-", candidate).strip("-")
+    return repaired or _slugify_note_name(candidate)
+
+
+def _parse_note_timestamp(value: str) -> datetime | None:
+    """Parse an ISO-8601 note timestamp, or return None if it is invalid."""
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if candidate.endswith("Z"):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+
+
+def validate_note_record(record, *, line_no: int | None = None) -> dict:
+    """Validate (and normalize) one ``.worker-bee/notes.jsonl`` record.
+
+    ``record`` is the decoded JSON value for a single line of the notes file.
+    It must be a JSON object with a non-empty string ``note`` field and,
+    when present, a string ``ts`` holding an ISO-8601 timestamp, a non-empty
+    addressable string ``name``, and an integer ``schema_version`` no newer
+    than ``NOTE_SCHEMA_VERSION``.
+
+    Missing or malformed ``name`` values are normalized to an addressable
+    kebab-case name (derived from the existing name when possible, otherwise
+    from the note text), and a missing ``schema_version`` defaults to
+    ``NOTE_SCHEMA_VERSION``.  Unknown extra fields are preserved.
+
+    Returns the normalized record.  Raises ``NoteSchemaError`` when the record
+    cannot be interpreted, so callers never silently accept a corrupt note.
+    """
+    where = f"line {line_no}: " if line_no is not None else ""
+    if not isinstance(record, dict):
+        raise NoteSchemaError(
+            f"{where}note record must be a JSON object, got {type(record).__name__}"
+        )
+
+    note = record.get("note")
+    if not isinstance(note, str) or not note.strip():
+        raise NoteSchemaError(
+            f"{where}note record requires a non-empty string 'note' field"
+        )
+
+    schema_version = record.get("schema_version", NOTE_SCHEMA_VERSION)
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+        raise NoteSchemaError(
+            f"{where}'schema_version' must be an integer, got {schema_version!r}"
+        )
+    if not 1 <= schema_version <= NOTE_SCHEMA_VERSION:
+        raise NoteSchemaError(
+            f"{where}unsupported 'schema_version' {schema_version} "
+            f"(this worker-bee supports 1..{NOTE_SCHEMA_VERSION})"
+        )
+
+    ts = record.get("ts", "")
+    if not isinstance(ts, str):
+        raise NoteSchemaError(f"{where}'ts' must be a string, got {ts!r}")
+    if ts and _parse_note_timestamp(ts) is None:
+        raise NoteSchemaError(
+            f"{where}'ts' must be an ISO-8601 timestamp, got {ts!r}"
+        )
+
+    entry = dict(record)
+    entry["schema_version"] = NOTE_SCHEMA_VERSION
+    entry["ts"] = ts
+    entry["note"] = note
+    entry["name"] = _coerce_note_name(record.get("name")) or _slugify_note_name(note)
+    return entry
+
 
 class NoteStore:
     """Persistent project-level notes store.
@@ -562,8 +695,12 @@ class NoteStore:
     (default: .worker-bee/notes.jsonl). The same store can be reused across
     chat rounds and sessions so notes survive beyond a single edit loop.
 
-    Each entry has the shape:
-        {"ts": <iso-timestamp>, "note": <text>, "name": <kebab-case-slug>}
+    Each entry has the shape described by ``NOTE_RECORD_SCHEMA``:
+        {"schema_version": <int>, "ts": <iso-timestamp>, "note": <text>,
+         "name": <kebab-case-slug>}
+
+    Every record read from and written to the file is checked by
+    ``validate_note_record`` so a malformed line can never become a note.
 
     Notes are addressed by their ``name`` — a short kebab-case slug chosen
     by the caller (e.g. ``plan-for-refactoring``, ``open-questions``).
@@ -584,11 +721,7 @@ class NoteStore:
     @staticmethod
     def _slugify(text: str) -> str:
         """Derive a kebab-case slug from arbitrary text."""
-        import re
-        slug = text.lower().strip()
-        slug = re.sub(r"[^a-z0-9]+", "-", slug)
-        slug = slug.strip("-")
-        return slug[:60] or "note"
+        return _slugify_note_name(text)
 
     def _load(self) -> list[dict]:
         if not self.path:
@@ -599,24 +732,32 @@ class NoteStore:
         seen_names: set[str] = set()
         try:
             with open(self.path, "r") as f:
-                for line in f:
+                for line_no, line in enumerate(f, start=1):
                     line = line.strip()
                     if not line:
                         continue
                     try:
-                        entry = json.loads(line)
-                        if isinstance(entry, dict) and "note" in entry:
-                            if "name" not in entry:
-                                entry["name"] = self._slugify(entry["note"])
-                            base = entry["name"]
-                            suffix = 2
-                            while entry["name"] in seen_names:
-                                entry["name"] = f"{base}-{suffix}"
-                                suffix += 1
-                            seen_names.add(entry["name"])
-                            notes.append(entry)
-                    except json.JSONDecodeError:
+                        decoded = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        logger.warning(
+                            "notes: skipping unparseable %s line %d: %s",
+                            self.path, line_no, exc,
+                        )
                         continue
+                    try:
+                        entry = validate_note_record(decoded, line_no=line_no)
+                    except NoteSchemaError as exc:
+                        logger.warning(
+                            "notes: skipping invalid %s record: %s", self.path, exc
+                        )
+                        continue
+                    base = entry["name"]
+                    suffix = 2
+                    while entry["name"] in seen_names:
+                        entry["name"] = f"{base}-{suffix}"
+                        suffix += 1
+                    seen_names.add(entry["name"])
+                    notes.append(entry)
         except OSError:
             return []
         return notes
@@ -624,8 +765,12 @@ class NoteStore:
     def _flush(self) -> None:
         if not self.path:
             return
-        text = "".join(json.dumps(entry, ensure_ascii=False) + "\n"
-                       for entry in self._notes)
+        # Validate before writing so a bad record can never reach the file
+        # (callers roll back their in-memory state when this raises).
+        text = "".join(
+            json.dumps(validate_note_record(entry), ensure_ascii=False) + "\n"
+            for entry in self._notes
+        )
         _atomic_write_text(self.path, text)
 
     def _find(self, name: str) -> int:
@@ -648,17 +793,18 @@ class NoteStore:
             raise ValueError("note text is empty")
         if name is None:
             name = self._slugify(note)
-        existing_names = {e.get("name") for e in self._notes}
-        if name in existing_names:
-            raise ValueError(
-                f"a note named '{name}' already exists; "
-                f"use update_note to modify it, or choose a different name"
-            )
-        entry = {
+        entry = validate_note_record({
+            "schema_version": NOTE_SCHEMA_VERSION,
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "note": note,
             "name": name,
-        }
+        })
+        existing_names = {e.get("name") for e in self._notes}
+        if entry["name"] in existing_names:
+            raise ValueError(
+                f"a note named '{entry['name']}' already exists; "
+                f"use update_note to modify it, or choose a different name"
+            )
         previous = [dict(e) for e in self._notes]
         self._notes.append(entry)
         if self.max_notes and len(self._notes) > self.max_notes:
@@ -668,7 +814,7 @@ class NoteStore:
         except BaseException:
             self._notes = previous
             raise
-        return name
+        return entry["name"]
 
     def get(self, index: int) -> dict:
         if index < 0 or index >= len(self._notes):
@@ -687,6 +833,7 @@ class NoteStore:
         previous = [dict(e) for e in self._notes]
         entry["note"] = note
         entry["ts"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        entry["schema_version"] = NOTE_SCHEMA_VERSION
         try:
             self._flush()
         except BaseException:
