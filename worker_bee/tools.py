@@ -30,9 +30,9 @@ TOOLS = [
     {
         "name": "read_file",
         "description": (
-            "Read the contents of a file. For large files, use offset and limit "
-            "to read specific line ranges. Files over 500 lines are automatically "
-            "truncated — use offset/limit to read further."
+            "Read the contents of a file. The complete file is returned. For "
+            "very large files, use offset and limit to read a specific line "
+            "range."
         ),
         "input_schema": {
             "type": "object",
@@ -47,7 +47,7 @@ TOOLS = [
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of lines to read (default: 500)",
+                    "description": "Maximum number of lines to read (default: no limit)",
                 },
             },
             "required": ["path"],
@@ -548,8 +548,6 @@ BELIEF_TOOLS = [
     },
 ]
 
-
-MAX_READ_LINES = 500
 
 DEFAULT_NOTES_PATH = ".worker-bee/notes.jsonl"
 MAX_PERSISTENT_NOTES = 100  # cap the persisted note history; oldest are rotated out
@@ -1655,7 +1653,9 @@ def _read_file(path, offset=None, limit=None):
 
     total = len(lines)
     start = max(0, (offset or 1) - 1)
-    max_lines = limit or MAX_READ_LINES
+    # No implicit cap: the whole file is returned unless the caller asks for a
+    # smaller window with ``limit``.
+    max_lines = limit if limit else total
 
     selected = lines[start:start + max_lines]
     numbered = []

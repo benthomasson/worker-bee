@@ -62,9 +62,9 @@ READ_ONLY_TOOLS = [
     {
         "name": "read_file",
         "description": (
-            "Read the contents of a file. For large files, use offset and limit "
-            "to read specific line ranges. Files over 500 lines are automatically "
-            "truncated — use offset/limit to read further."
+            "Read the contents of a file. The complete file is returned. For "
+            "very large files, use offset and limit to read a specific line "
+            "range."
         ),
         "input_schema": {
             "type": "object",
@@ -79,7 +79,7 @@ READ_ONLY_TOOLS = [
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of lines to read (default: 500)",
+                    "description": "Maximum number of lines to read (default: no limit)",
                 },
             },
             "required": ["path"],

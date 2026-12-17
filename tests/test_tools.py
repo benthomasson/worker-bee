@@ -427,6 +427,61 @@ def test_read_file_does_not_follow_symlinked_file_inside_workspace(tmp_path):
     assert "Error reading file" in result
 
 
+def _serve_lines(monkeypatch, count):
+    """Serve ``count`` numbered lines for any read_file call.
+
+    The descriptor-pinned opener is bypassed so these tests exercise the
+    offset/limit selection logic rather than the sandbox filesystem layer.
+    """
+    import io
+
+    text = "".join(f"line {i}\n" for i in range(1, count + 1))
+    monkeypatch.setattr(
+        tools,
+        "_open_file_for_read",
+        lambda path, **kwargs: io.StringIO(text),
+    )
+
+
+def test_read_file_returns_entire_file_without_implicit_truncation(tmp_path, monkeypatch):
+    tools.set_workspace_root(tmp_path)
+    (tmp_path / "big.txt").write_text("")
+    _serve_lines(monkeypatch, 1200)
+
+    result = tools.execute_tool("read_file", {"path": "big.txt"})
+
+    assert "more lines" not in result
+    assert "1200\tline 1200" in result
+    assert len(str(result).splitlines()) == 1200
+
+
+def test_read_file_explicit_limit_still_truncates_with_continuation(tmp_path, monkeypatch):
+    tools.set_workspace_root(tmp_path)
+    (tmp_path / "small.txt").write_text("")
+    _serve_lines(monkeypatch, 20)
+
+    result = tools.execute_tool("read_file", {"path": "small.txt", "limit": 5})
+
+    assert "1\tline 1" in result
+    assert "5\tline 5" in result
+    assert "6\tline 6" not in result
+    assert "15 more lines" in result
+    assert "Use offset=6" in result
+
+
+def test_read_file_offset_starts_where_requested(tmp_path, monkeypatch):
+    tools.set_workspace_root(tmp_path)
+    (tmp_path / "medium.txt").write_text("")
+    _serve_lines(monkeypatch, 700)
+
+    result = tools.execute_tool("read_file", {"path": "medium.txt", "offset": 600})
+
+    assert "599\tline 599" not in result
+    assert "600\tline 600" in result
+    assert "700\tline 700" in result
+    assert "more lines" not in result
+
+
 def test_edit_file_does_not_follow_symlinked_file_inside_workspace(tmp_path):
     tools.set_workspace_root(tmp_path)
     target = tmp_path / "target.txt"
