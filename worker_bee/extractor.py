@@ -226,7 +226,7 @@ def _find_gated(db_path: str) -> list[dict]:
     out_names_by_node = {}
     for row in rows:
         antecedents = json.loads(row["antecedents_json"])
-        if not antecedents:
+        if not isinstance(antecedents, list) or not antecedents:
             continue
 
         placeholders = ",".join("?" for _ in antecedents)
@@ -276,7 +276,7 @@ def _find_contradictions(db_path: str) -> list[dict]:
     issues = []
     for row in rows:
         members = json.loads(row["nodes_json"])
-        if len(members) < 2:
+        if not isinstance(members, list) or len(members) < 2:
             continue
 
         placeholders = ",".join("?" for _ in members)

@@ -386,6 +386,50 @@ def test_extract_stale_handles_z_suffix_created_at(reasons_db, tmp_path):
     assert extract(reasons_db, types=["stale"]) == []
 
 
+@pytest.mark.parametrize(
+    "antecedents_json",
+    [json.dumps({"node-b": "OUT"}), json.dumps("node-b"), json.dumps(3), json.dumps(None)],
+)
+def test_extract_gated_skips_non_list_antecedents(reasons_db, antecedents_json):
+    conn = sqlite3.connect(str(reasons_db))
+    conn.execute(
+        "INSERT INTO nodes (id, text, truth_value) VALUES (?, ?, ?)",
+        ("node-a", "Node A", "IN"),
+    )
+    conn.execute(
+        "INSERT INTO nodes (id, text, truth_value) VALUES (?, ?, ?)",
+        ("node-b", "Node B", "OUT"),
+    )
+    conn.execute(
+        "INSERT INTO justifications (node_id, type, antecedents_json) VALUES (?, ?, ?)",
+        ("node-a", "SL", antecedents_json),
+    )
+    conn.commit()
+    conn.close()
+
+    assert extract(reasons_db, types=["gated"]) == []
+
+
+@pytest.mark.parametrize(
+    "nodes_json",
+    [json.dumps({"node-a": "IN", "node-b": "IN"}), json.dumps("node-a"), json.dumps(5), json.dumps(None)],
+)
+def test_extract_contradiction_skips_non_list_members(reasons_db, nodes_json):
+    conn = sqlite3.connect(str(reasons_db))
+    conn.executemany(
+        "INSERT INTO nodes (id, text, truth_value) VALUES (?, ?, ?)",
+        [("node-a", "Yes", "IN"), ("node-b", "No", "IN")],
+    )
+    conn.execute(
+        "INSERT INTO nogoods (id, nodes_json) VALUES (?, ?)",
+        ("nogood-malformed", nodes_json),
+    )
+    conn.commit()
+    conn.close()
+
+    assert extract(reasons_db, types=["contradiction"]) == []
+
+
 def test_extract_type_filter(reasons_db):
     conn = sqlite3.connect(str(reasons_db))
     conn.execute(
