@@ -11,6 +11,7 @@ from pathlib import Path
 
 from worker_bee.tokens import count_tokens
 from worker_bee.diagnostics import get_logger
+from worker_bee.schema import read_schema
 
 logger = get_logger(__name__)
 
@@ -40,9 +41,18 @@ def trace_belief(
     db_path = Path(db_path)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
+    schema = read_schema(conn)
 
+    fields = schema.select(
+        ("nodes", "id"),
+        ("nodes", "text"),
+        ("nodes", "source"),
+        ("nodes", "truth_value"),
+    )
+    table = schema.table_ref("nodes")
+    node_id = schema.column_ref("nodes", "id")
     row = conn.execute(
-        "SELECT id, text, source, truth_value FROM nodes WHERE id = ?",
+        f"SELECT {fields} FROM {table} WHERE {node_id} = ?",
         (belief_id,),
     ).fetchone()
     conn.close()

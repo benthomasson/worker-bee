@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from worker_bee.diagnostics import get_logger
+from worker_bee.schema import ReadSchema, read_schema
 
 logger = get_logger(__name__)
 
@@ -80,13 +81,22 @@ def filter_acceptance_gates(
     # avoids making acceptance depend on a connection-specific limit.
     batch_size = 900
     with sqlite3.connect(str(db_path)) as conn:
+        schema = read_schema(conn)
+        fields = schema.select(
+            ("nodes", "id"),
+            ("nodes", "truth_value"),
+            ("nodes", "reviewed_at"),
+            ("nodes", "verified_at"),
+        )
+        table = schema.table_ref("nodes")
+        id_column = schema.column_ref("nodes", "id")
         id_list = list(ids)
         for start in range(0, len(id_list), batch_size):
             batch = id_list[start:start + batch_size]
             placeholders = ",".join("?" for _ in batch)
             rows = conn.execute(
-                f"SELECT id, truth_value, reviewed_at, verified_at FROM nodes "
-                f"WHERE id IN ({placeholders})", tuple(batch)
+                f"SELECT {fields} FROM {table} "
+                f"WHERE {id_column} IN ({placeholders})", tuple(batch)
             ).fetchall()
             accepted.update(
                 row[0] for row in rows
@@ -106,15 +116,31 @@ def _find_gated(db_path: str) -> list[dict]:
     """Find nodes that are IN but have an OUT antecedent."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    rows = conn.execute("""
-        SELECT j.node_id, j.antecedents_json, n.text, n.source
-        FROM justifications j
-        JOIN nodes n ON n.id = j.node_id
-        WHERE n.truth_value = 'IN'
-          AND (n.verified_at IS NULL OR n.verified_at = '')
+    schema = read_schema(conn)
+    fields = schema.select(
+        ("justifications", "node_id", "j"),
+        ("justifications", "antecedents_json", "j"),
+        ("nodes", "text", "n"),
+        ("nodes", "source", "n"),
+    )
+    justifications = schema.table_ref("justifications", "j")
+    nodes = schema.table_ref("nodes", "n")
+    node_key = schema.column_ref("justifications", "node_id", "j")
+    joined_node_id = schema.column_ref("nodes", "id", "n")
+    truth_value = schema.column_ref("nodes", "truth_value", "n")
+    verified_at = schema.column_ref("nodes", "verified_at", "n")
+    rows = conn.execute(f"""
+        SELECT {fields}
+        FROM {justifications}
+        JOIN {nodes} ON {joined_node_id} = {node_key}
+        WHERE {truth_value} = 'IN'
+          AND ({verified_at} IS NULL OR {verified_at} = '')
         ORDER BY j.rowid
     """).fetchall()
 
+    plain_nodes = schema.table_ref("nodes")
+    plain_id = schema.column_ref("nodes", "id")
+    plain_truth_value = schema.column_ref("nodes", "truth_value")
     issues = []
     issues_by_node = {}
     out_names_by_node = {}
@@ -127,7 +153,9 @@ def _find_gated(db_path: str) -> list[dict]:
         out_ids = {
             out_ant["id"]
             for out_ant in conn.execute(
-                f"SELECT id FROM nodes WHERE id IN ({placeholders}) AND truth_value = 'OUT'",
+                f"SELECT {plain_id} AS \"id\" FROM {plain_nodes} "
+                f"WHERE {plain_id} IN ({placeholders}) "
+                f"AND {plain_truth_value} = 'OUT'",
                 antecedents,
             )
         }
@@ -165,7 +193,13 @@ def _find_contradictions(db_path: str) -> list[dict]:
     """Find nogoods where all member nodes are still IN."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    rows = conn.execute("SELECT id, nodes_json FROM nogoods").fetchall()
+    schema = read_schema(conn)
+    nogoods = schema.table_ref("nogoods")
+    nogood_fields = schema.select(("nogoods", "id"), ("nogoods", "nodes_json"))
+    nodes = schema.table_ref("nodes")
+    node_id = schema.column_ref("nodes", "id")
+    truth_value = schema.column_ref("nodes", "truth_value")
+    rows = conn.execute(f"SELECT {nogood_fields} FROM {nogoods}").fetchall()
 
     issues = []
     for row in rows:
@@ -175,7 +209,8 @@ def _find_contradictions(db_path: str) -> list[dict]:
 
         placeholders = ",".join("?" for _ in members)
         in_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE id IN ({placeholders}) AND truth_value = 'IN'",
+            f"SELECT COUNT(*) as c FROM {nodes} WHERE {node_id} IN ({placeholders}) "
+            f"AND {truth_value} = 'IN'",
             members,
         ).fetchone()["c"]
 
@@ -197,12 +232,24 @@ def _find_stale(db_path: str) -> list[dict]:
     """Find nodes whose source files may have changed since derivation."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    rows = conn.execute("""
-        SELECT id, text, source, source_hash, created_at
-        FROM nodes
-        WHERE truth_value = 'IN'
-          AND source != ''
-          AND created_at != ''
+    schema = read_schema(conn)
+    fields = schema.select(
+        ("nodes", "id"),
+        ("nodes", "text"),
+        ("nodes", "source"),
+        ("nodes", "source_hash"),
+        ("nodes", "created_at"),
+    )
+    table = schema.table_ref("nodes")
+    source = schema.column_ref("nodes", "source")
+    created_at = schema.column_ref("nodes", "created_at")
+    truth_value = schema.column_ref("nodes", "truth_value")
+    rows = conn.execute(f"""
+        SELECT {fields}
+        FROM {table}
+        WHERE {truth_value} = 'IN'
+          AND {source} != ''
+          AND {created_at} != ''
     """).fetchall()
     conn.close()
 
@@ -229,12 +276,18 @@ def _find_unreviewed(db_path: str) -> list[dict]:
     """Find derived nodes that haven't been reviewed."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    rows = conn.execute("""
-        SELECT id, text, source
-        FROM nodes
-        WHERE truth_value = 'IN'
-          AND created_at != ''
-          AND (reviewed_at IS NULL OR reviewed_at = '')
+    schema = read_schema(conn)
+    fields = schema.select(("nodes", "id"), ("nodes", "text"), ("nodes", "source"))
+    table = schema.table_ref("nodes")
+    created_at = schema.column_ref("nodes", "created_at")
+    reviewed_at = schema.column_ref("nodes", "reviewed_at")
+    truth_value = schema.column_ref("nodes", "truth_value")
+    rows = conn.execute(f"""
+        SELECT {fields}
+        FROM {table}
+        WHERE {truth_value} = 'IN'
+          AND {created_at} != ''
+          AND ({reviewed_at} IS NULL OR {reviewed_at} = '')
     """).fetchall()
     conn.close()
 

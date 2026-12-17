@@ -11,6 +11,7 @@ from pathlib import Path
 
 from worker_bee.tracer import trace_belief
 from worker_bee.diagnostics import get_logger
+from worker_bee.schema import read_schema
 
 logger = get_logger(__name__)
 
@@ -215,15 +216,29 @@ def _find_unverified_gated(db_path: str) -> list[str]:
     """Find gated beliefs that haven't been verified yet."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
+    schema = read_schema(conn)
 
-    rows = conn.execute("""
-        SELECT j.node_id, j.antecedents_json
-        FROM justifications j
-        JOIN nodes n ON n.id = j.node_id
-        WHERE n.truth_value = 'IN'
-          AND (n.verified_at IS NULL OR n.verified_at = '')
+    fields = schema.select(
+        ("justifications", "node_id", "j"),
+        ("justifications", "antecedents_json", "j"),
+    )
+    justifications = schema.table_ref("justifications", "j")
+    nodes = schema.table_ref("nodes", "n")
+    node_key = schema.column_ref("justifications", "node_id", "j")
+    joined_node_id = schema.column_ref("nodes", "id", "n")
+    truth_value = schema.column_ref("nodes", "truth_value", "n")
+    verified_at = schema.column_ref("nodes", "verified_at", "n")
+    rows = conn.execute(f"""
+        SELECT {fields}
+        FROM {justifications}
+        JOIN {nodes} ON {joined_node_id} = {node_key}
+        WHERE {truth_value} = 'IN'
+          AND ({verified_at} IS NULL OR {verified_at} = '')
     """).fetchall()
 
+    plain_nodes = schema.table_ref("nodes")
+    plain_id = schema.column_ref("nodes", "id")
+    plain_truth_value = schema.column_ref("nodes", "truth_value")
     gated: list[str] = []
     seen: set[str] = set()
     for row in rows:
@@ -233,7 +248,8 @@ def _find_unverified_gated(db_path: str) -> list[str]:
 
         placeholders = ",".join("?" for _ in antecedents)
         out_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE id IN ({placeholders}) AND truth_value = 'OUT'",
+            f"SELECT COUNT(*) as c FROM {plain_nodes} "
+            f"WHERE {plain_id} IN ({placeholders}) AND {plain_truth_value} = 'OUT'",
             antecedents,
         ).fetchone()["c"]
 
