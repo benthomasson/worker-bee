@@ -77,6 +77,15 @@ def test_retract_and_supersede_schemas_are_registered():
     assert "new_id" in supersede["input_schema"]["properties"]
 
 
+def test_search_beliefs_schema_accepts_format():
+    search_beliefs = next(t for t in BELIEF_TOOLS if t["name"] == "search_beliefs")
+    props = search_beliefs["input_schema"]["properties"]
+    assert "format" in props
+    assert props["format"]["type"] == "string"
+    # ``format`` is optional; only the query is required.
+    assert search_beliefs["input_schema"]["required"] == ["query"]
+
+
 def test_dispatch_routes_new_tools():
     # Both tools must be wired into execute_tool (not "Unknown tool").
     # Use a no-store config so we exercise the routing path deterministically.
@@ -218,3 +227,37 @@ def test_supersede_belief_hive_only_is_refused(store):
     assert "hive" in out
     from reasons.api import show_node
     assert show_node("hive-shared-fact", db_path=tools._belief_store.hive_path)["truth_value"] == "IN"
+
+
+# ---------------------------------------------------------------------------
+# search_beliefs formats
+# ---------------------------------------------------------------------------
+
+def test_search_beliefs_full_format_includes_text(store):
+    out = execute_tool("search_beliefs", {"query": "notes"})
+    assert "notes-are-persisted: Notes persist across sessions." in out
+
+
+def test_search_beliefs_names_only_format_omits_text(store):
+    out = execute_tool("search_beliefs", {"query": "notes", "format": "names-only"})
+    assert "notes-are-persisted" in out
+    # No descriptions at all — just "[TRUTH] id" lines.
+    assert "Notes persist across sessions." not in out
+    assert out.strip() == "[IN] notes-are-persisted"
+
+
+def test_search_beliefs_names_only_is_shorter_than_full(store):
+    full = execute_tool("search_beliefs", {"query": "sessions"})
+    names = execute_tool("search_beliefs", {"query": "sessions", "format": "names-only"})
+    assert "notes-are-persisted" in names
+    assert len(names) < len(full)
+
+
+def test_search_beliefs_names_only_no_matches(store):
+    out = execute_tool("search_beliefs", {"query": "zzz-no-such-belief", "format": "names-only"})
+    assert "No beliefs matching" in out
+
+
+def test_search_beliefs_unknown_format_falls_back_to_full(store):
+    out = execute_tool("search_beliefs", {"query": "notes", "format": "bogus"})
+    assert "notes-are-persisted: Notes persist across sessions." in out
