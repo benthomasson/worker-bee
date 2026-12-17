@@ -28,6 +28,7 @@ responses. Use get_cost_summary() to retrieve accumulated stats.
 
 import importlib
 import json
+import math
 import os
 import shutil
 import socket
@@ -270,6 +271,128 @@ def _valid_token_count(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _valid_cost(value) -> bool:
+    """Return whether a provider cost field is a usable non-negative amount."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
+def _usage_value(usage, key):
+    """Return ``(present, value)`` for a usage field on a dict or object.
+
+    Providers expose usage through different shapes: plain dicts (CLI JSON
+    envelopes, LangChain metadata) and SDK objects. Supporting both here keeps
+    accounting from silently reading zero for one of the shapes.
+    """
+    if isinstance(usage, dict):
+        if key in usage:
+            return True, usage[key]
+        return False, None
+    if usage is None:
+        return False, None
+    try:
+        return True, getattr(usage, key)
+    except Exception:
+        return False, None
+
+
+def _first_token_count(usage, *keys):
+    """Return the first usable token count among ``keys``, or ``None``.
+
+    Integrations disagree on field names (``input_tokens`` vs
+    ``prompt_tokens``). Trying every supported spelling avoids recording an
+    unknown count as a measured zero.
+    """
+    for key in keys:
+        present, value = _usage_value(usage, key)
+        if present and _valid_token_count(value):
+            return value
+    return None
+
+
+def _usage_fields(usage):
+    """Return ``(input_tokens, output_tokens)`` from a provider usage payload.
+
+    Counts are returned as ``None`` when the provider exposed no usable value,
+    so callers can distinguish "absent" from "measured zero".
+    """
+    return (
+        _first_token_count(usage, "input_tokens", "prompt_tokens"),
+        _first_token_count(usage, "output_tokens", "completion_tokens"),
+    )
+
+
+def _cache_input_tokens(usage):
+    """Return cache token counts an Anthropic-style usage payload exposes.
+
+    Both the SDK objects (``cache_read_input_tokens``) and LangChain's
+    ``input_token_details`` nest these counts separately from ``input_tokens``,
+    so they must be added back or consumption is underreported.
+    """
+    values = []
+    for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+        present, value = _usage_value(usage, key)
+        if present:
+            values.append(value)
+    _, details = _usage_value(usage, "input_token_details")
+    if details is not None:
+        for key in ("cache_creation", "cache_read"):
+            present, value = _usage_value(details, key)
+            if present:
+                values.append(value)
+    return values
+
+
+def _anthropic_usage(usage):
+    """Return ``(input, output, usage_known)`` including Anthropic cache tokens.
+
+    Anthropic reports cache reads/writes separately from ``input_tokens``;
+    ignoring them underreports consumption.
+    """
+    input_tokens, output_tokens = _usage_fields(usage)
+    usage_known = _valid_token_count(input_tokens) and _valid_token_count(output_tokens)
+    if _valid_token_count(input_tokens):
+        for value in _cache_input_tokens(usage):
+            if _valid_token_count(value):
+                input_tokens += value
+            else:
+                usage_known = False
+    return input_tokens, output_tokens, usage_known
+
+
+def _langchain_usage(response):
+    """Return ``(input, output)`` usage reported by a LangChain adapter.
+
+    Adapters are inconsistent: modern ones populate ``usage_metadata``, others
+    only ``response_metadata["usage"]``, and some expose usage solely under the
+    legacy ``response_metadata["token_usage"]`` key. Reading every supported
+    location (and merging them) prevents a supported-but-unread field from
+    underreporting consumption.
+    """
+    response_metadata = getattr(response, "response_metadata", None)
+    if not isinstance(response_metadata, dict):
+        response_metadata = {}
+    sources = [
+        getattr(response, "usage_metadata", None),
+        response_metadata.get("usage"),
+        response_metadata.get("token_usage"),
+    ]
+    input_tokens = output_tokens = None
+    for source in sources:
+        # Cache-token details live beside the prompt count in each source, so
+        # they must be folded in here rather than after source selection.
+        source_input, source_output, _ = _anthropic_usage(source)
+        if input_tokens is None and _valid_token_count(source_input):
+            input_tokens = source_input
+        if output_tokens is None and _valid_token_count(source_output):
+            output_tokens = source_output
+    return input_tokens, output_tokens
+
+
 def _record_cost(
     model: str,
     input_tokens: int,
@@ -290,6 +413,7 @@ def _record_cost(
     output_valid = _valid_token_count(output_tokens)
     input_tokens = input_tokens if input_valid else 0
     output_tokens = output_tokens if output_valid else 0
+    cost_usd = cost_usd if _valid_cost(cost_usd) else 0.0
     usage_known = usage_known and input_valid and output_valid
     _last_usage.set({
         "prompt_tokens": input_tokens,
@@ -357,11 +481,17 @@ def _parse_cli_json(output: str, model: str) -> str:
                     continue
                 input = tokens.get("input")
                 candidates = tokens.get("candidates")
-                if not (_valid_token_count(input) and _valid_token_count(candidates)):
+                # Record whichever counts the integration did expose.  Marking
+                # the call unknown is enough to flag incomplete usage; zeroing
+                # the readable counts would underreport consumption.
+                if _valid_token_count(input):
+                    input_tokens += input
+                else:
                     usage_known = False
-                    continue
-                input_tokens += input
-                output_tokens += candidates
+                if _valid_token_count(candidates):
+                    output_tokens += candidates
+                else:
+                    usage_known = False
         _record_cost(
             model, input_tokens, output_tokens, 0.0,
             usage_known=usage_known,
@@ -369,29 +499,7 @@ def _parse_cli_json(output: str, model: str) -> str:
         return text
 
     text = data.get("result", output)
-    usage = data.get("usage")
-    usage_known = (
-        isinstance(usage, dict)
-        and _valid_token_count(usage.get("input_tokens"))
-        and _valid_token_count(usage.get("output_tokens"))
-    )
-    input_tokens = 0
-    output_tokens = 0
-    if isinstance(usage, dict):
-        input_tokens = usage.get("input_tokens", 0)
-        output_tokens = usage.get("output_tokens", 0)
-        if _valid_token_count(input_tokens):
-            for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
-                if key in usage:
-                    value = usage[key]
-                    if not _valid_token_count(value):
-                        usage_known = False
-                    else:
-                        input_tokens += value
-        else:
-            input_tokens = 0
-        if not _valid_token_count(output_tokens):
-            output_tokens = 0
+    input_tokens, output_tokens, usage_known = _anthropic_usage(data.get("usage"))
     cost_usd = data.get("total_cost_usd", 0.0)
     _record_cost(model, input_tokens, output_tokens, cost_usd, usage_known=usage_known)
     return text
@@ -642,22 +750,9 @@ def _invoke_api(prompt: str, model: str, timeout: int = 300) -> str:
             config["callbacks"] = [handler]
         response = llm.invoke(prompt, config=config)
 
-        response_metadata = getattr(response, "response_metadata", None) or {}
-        usage = getattr(response, "usage_metadata", None) or response_metadata.get("usage", {})
-        if isinstance(usage, dict):
-            input_tokens = usage.get("input_tokens", usage.get("prompt_tokens"))
-            output_tokens = usage.get("output_tokens", usage.get("completion_tokens"))
-        else:
-            input_tokens = output_tokens = None
+        input_tokens, output_tokens = _langchain_usage(response)
         content = response.content
-        usage_known = _valid_token_count(input_tokens) and _valid_token_count(output_tokens)
-        _record_cost(
-            model,
-            input_tokens if usage_known else 0,
-            output_tokens if usage_known else 0,
-            0.0,
-            usage_known=usage_known,
-        )
+        _record_cost(model, input_tokens, output_tokens, 0.0)
         accounted = True
         return content
     except Exception as exc:
@@ -786,8 +881,7 @@ def _invoke_openai(prompt: str, model: str, timeout: int = 300) -> str:
                     if hasattr(part, "text"):
                         text += part.text
         usage = getattr(response, "usage", None)
-        input_tokens = getattr(usage, "input_tokens", None) if usage else None
-        output_tokens = getattr(usage, "output_tokens", None) if usage else None
+        input_tokens, output_tokens = _usage_fields(usage)
         usage_known = _valid_token_count(input_tokens) and _valid_token_count(output_tokens)
         _record_cost(
             model,
@@ -888,8 +982,8 @@ def _invoke_ollama_request(prompt: str, model: str, timeout: int = 300) -> str:
         )
         _record_cost(
             model,
-            prompt_tokens if usage_known else 0,
-            completion_tokens if usage_known else 0,
+            prompt_tokens,
+            completion_tokens,
             0.0,
             usage_known=usage_known,
         )
@@ -990,14 +1084,13 @@ class _AnthropicProvider:
             _normalize_provider_exception(exc, self.model, timeout)
 
         try:
-            usage = getattr(response, "usage", None)
-            input_tokens = getattr(usage, "input_tokens", None) if usage is not None else None
-            output_tokens = getattr(usage, "output_tokens", None) if usage is not None else None
-            usage_known = _valid_token_count(input_tokens) and _valid_token_count(output_tokens)
+            input_tokens, output_tokens, usage_known = _anthropic_usage(
+                getattr(response, "usage", None)
+            )
             _record_cost(
                 self.model,
-                input_tokens if usage_known else 0,
-                output_tokens if usage_known else 0,
+                input_tokens,
+                output_tokens,
                 0.0,
                 usage_known=usage_known,
             )
@@ -1097,8 +1190,8 @@ class _OllamaProvider:
             )
             _record_cost(
                 f"ollama:{self.model}",
-                prompt_tokens if usage_known else 0,
-                completion_tokens if usage_known else 0,
+                prompt_tokens,
+                completion_tokens,
                 0.0,
                 usage_known=usage_known,
             )
@@ -1257,15 +1350,12 @@ class _OpenAIProvider:
         try:
             parsed = self._parse_response(response)
             usage = getattr(response, "usage", None)
-            input_tokens = getattr(usage, "input_tokens", None) if usage is not None else None
-            output_tokens = getattr(usage, "output_tokens", None) if usage is not None else None
-            usage_known = _valid_token_count(input_tokens) and _valid_token_count(output_tokens)
+            input_tokens, output_tokens = _usage_fields(usage)
             _record_cost(
                 f"openai:{self.model}",
-                input_tokens if usage_known else 0,
-                output_tokens if usage_known else 0,
+                input_tokens,
+                output_tokens,
                 0.0,
-                usage_known=usage_known,
             )
             return parsed
         except Exception:
