@@ -806,6 +806,7 @@ _edited_files: set[str] = set()
 _ALLOWED_COMMANDS = frozenset({
     "awk", "cat", "cargo", "cut", "diff", "find", "git", "grep", "head",
     "ls", "python", "python3", "pytest", "pwd", "rm", "ruff", "sed", "sort",
+    "worker-bee",
     "tail", "tee", "tr", "uniq", "uv", "wc", "which",
 })
 
@@ -1860,6 +1861,10 @@ def _validate_special_command(argv):
                or arg.startswith(("--upload-pack=", "--receive-pack=", "--exec-path=", "--config-env="))
                for arg in args):
             return "Error: git helper options are not allowed"
+
+    if executable == "worker-bee":
+        if not any(arg in ("--help", "-h", "--version") for arg in argv[1:]):
+            return "Error: worker-bee is only allowed with --help or --version"
 
     if executable == "cargo":
         # Permit building, testing, and inspecting the workspace's Rust
