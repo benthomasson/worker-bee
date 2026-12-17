@@ -901,9 +901,12 @@ def _landlock_preexec(root: Path, read_paths: tuple[Path, ...] = ()) -> None:
     read_execute = (_LANDLOCK_ACCESS_FS_EXECUTE | _LANDLOCK_ACCESS_FS_READ_FILE |
                     _LANDLOCK_ACCESS_FS_READ_DIR)
     paths = [(root, all_access)]
-    for system_path in ("/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/dev", "/tmp"):
+    dev_access = read_execute | _LANDLOCK_ACCESS_FS_WRITE_FILE
+    for system_path in ("/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/tmp"):
         if os.path.isdir(system_path):
             paths.append((Path(system_path), read_execute))
+    if os.path.isdir("/dev"):
+        paths.append((Path("/dev"), dev_access))
     # PATH may contain a virtualenv or another project-local installation that
     # is not beneath a standard system directory.  Permit loading those files,
     # but never grant them write access.
