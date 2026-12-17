@@ -549,10 +549,20 @@ def _print_turn_duration(turn_started: float, session: EditSession) -> None:
 
 
 def _finish_session(log: dict, session: EditSession) -> None:
+    from .tools import save_edited_files_manifest, get_edited_files
+    manifest = save_edited_files_manifest()
+    edited = get_edited_files()
     _log_event(log, "session_end",
                turns=session.turns_used, completed=session.completed,
-               duration_seconds=session.duration_seconds)
+               duration_seconds=session.duration_seconds,
+               edited_files=edited)
     _print_summary(session)
+    if edited:
+        print(f"  Files edited ({len(edited)}):", file=sys.stderr)
+        for f in edited:
+            print(f"    {f}", file=sys.stderr)
+        if manifest:
+            print(f"  Manifest: {manifest}", file=sys.stderr)
 
 
 def _print_tool_call(block: ToolUseBlock) -> None:

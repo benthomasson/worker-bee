@@ -802,6 +802,7 @@ _belief_store = BeliefStore()
 # read-only root; write tools (write_file, edit_file) and run_command stay
 # confined to the workspace.
 _read_only_roots: list[Path] = []
+_edited_files: set[str] = set()
 _ALLOWED_COMMANDS = frozenset({
     "awk", "cat", "cargo", "cut", "diff", "find", "git", "grep", "head",
     "ls", "python", "python3", "pytest", "pwd", "rm", "ruff", "sed", "sort",
@@ -938,6 +939,28 @@ def set_workspace_root(path: str | os.PathLike[str] | None) -> None:
     """Set the tool workspace and clear previously granted read-only roots."""
     _configure_workspace_root(path)
     _read_only_roots.clear()
+    _edited_files.clear()
+
+
+def get_edited_files() -> list[str]:
+    """Return sorted list of files edited by write_file/edit_file this session."""
+    return sorted(_edited_files)
+
+
+def save_edited_files_manifest(directory: str | os.PathLike[str] | None = None) -> str | None:
+    """Write .worker-bee/edited-files.json listing all files edited this session.
+
+    Returns the manifest path, or None if no files were edited.
+    """
+    if not _edited_files:
+        return None
+    target_dir = Path(directory) if directory else get_workspace_root()
+    manifest_dir = target_dir / ".worker-bee"
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = manifest_dir / "edited-files.json"
+    import json as _json
+    manifest_path.write_text(_json.dumps(get_edited_files(), indent=2) + "\n")
+    return str(manifest_path)
 
 
 def set_read_only_paths(paths: str | os.PathLike[str] | list[str | os.PathLike[str]] | None) -> None:
@@ -1620,6 +1643,7 @@ def _write_file(path, content):
         # _atomic_write_text creates missing parents through pinned directory
         # descriptors, avoiding a mkdir-then-use symlink replacement race.
         _atomic_write_text(path, content)
+        _edited_files.add(str(path))
         return f"Successfully wrote to {path}"
     except Exception as e:
         return f"Error writing file: {e}"
@@ -1641,6 +1665,7 @@ def _edit_file(path, old_string, new_string):
 
         new_content = content.replace(old_string, new_string, 1)
         _atomic_write_text(path, new_content)
+        _edited_files.add(str(path))
         return f"Successfully edited {path}"
     except Exception as e:
         return f"Error editing file: {e}"
