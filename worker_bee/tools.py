@@ -805,8 +805,8 @@ _read_only_roots: list[Path] = []
 _edited_files: set[str] = set()
 _ALLOWED_COMMANDS = frozenset({
     "awk", "cat", "cargo", "cut", "diff", "find", "git", "grep", "head",
-    "ls", "python", "python3", "pytest", "pwd", "rm", "ruff", "sed", "sort",
-    "worker-bee",
+    "ls", "pip", "pip3", "python", "python3", "pytest", "pwd", "rm", "ruff",
+    "sed", "sort", "worker-bee",
     "tail", "tee", "tr", "uniq", "uv", "wc", "which",
 })
 
@@ -1866,6 +1866,11 @@ def _validate_special_command(argv):
         if not any(arg in ("--help", "-h", "--version") for arg in argv[1:]):
             return "Error: worker-bee is only allowed with --help or --version"
 
+    if executable in ("pip", "pip3"):
+        subcommand = next((arg for arg in args if not arg.startswith("-")), None)
+        if subcommand not in ("list", "show"):
+            return f"Error: pip is only allowed with list or show, not: {subcommand or '(missing)'}"
+
     if executable == "cargo":
         # Permit building, testing, and inspecting the workspace's Rust
         # packages.  Installing, linking, and toolchain operations that fetch
@@ -1956,6 +1961,11 @@ def _run_command(command):
                 error = _check_pytest_paths(argv[index + 2:])
                 if error:
                     return error
+            elif module == "pip":
+                pip_args = argv[index + 2:]
+                pip_sub = next((a for a in pip_args if not a.startswith("-")), None)
+                if pip_sub not in ("list", "show"):
+                    return f"Error: python -m pip is only allowed with list or show, not: {pip_sub or '(missing)'}"
             elif module in ("py_compile", "compileall", "ruff"):
                 path_args = {i for i in range(index + 2, len(argv)) if not argv[i].startswith("-")}
             else:
