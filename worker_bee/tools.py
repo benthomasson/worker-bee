@@ -1951,7 +1951,7 @@ def _run_command(command):
                 error = _check_pytest_paths(argv[index + 2:])
                 if error:
                     return error
-            elif module in ("py_compile", "compileall"):
+            elif module in ("py_compile", "compileall", "ruff"):
                 path_args = {i for i in range(index + 2, len(argv)) if not argv[i].startswith("-")}
             else:
                 return "Error: python -m arbitrary module execution is not allowed"
