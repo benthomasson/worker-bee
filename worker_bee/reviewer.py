@@ -11,6 +11,7 @@ from pathlib import Path
 
 from worker_bee.dispatcher import dispatch
 from worker_bee.diagnostics import get_logger
+from worker_bee.schema import check_schema_version
 
 logger = get_logger(__name__)
 
@@ -88,6 +89,7 @@ def review_unreviewed(
     Returns a list of ReviewResult for each belief reviewed.
     """
     db_path = Path(db_path)
+    check_schema_version(db_path)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
 

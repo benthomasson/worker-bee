@@ -10,6 +10,7 @@ from pathlib import Path
 from worker_bee.editor import run_edit_loop, EditSession
 from worker_bee.tracer import trace_belief, TraceResult
 from worker_bee.diagnostics import get_logger
+from worker_bee.schema import check_schema_version
 
 logger = get_logger(__name__)
 
@@ -101,6 +102,7 @@ def fix_belief(
 
 def _get_verify_result(db_path: str, belief_id: str) -> dict:
     """Look up the verify_result from node metadata."""
+    check_schema_version(db_path)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     row = conn.execute(

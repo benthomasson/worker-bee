@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from worker_bee.diagnostics import get_logger
+from worker_bee.schema import check_schema_version
 
 logger = get_logger(__name__)
 
@@ -22,6 +23,9 @@ def extract(db_path: str | Path, *, types: list[str] | None = None) -> list[dict
     if not db_path.exists():
         logger.error("extract: database not found: %s", db_path)
         raise FileNotFoundError(f"Database not found: {db_path}")
+
+    # Refuse to interpret a schema this release does not know about.
+    check_schema_version(db_path)
 
     issues: list[dict] = []
     all_types = types or ["gated", "contradiction", "stale", "unreviewed"]
@@ -57,6 +61,8 @@ def filter_acceptance_gates(
         raise FileNotFoundError(f"Database not found: {db_path}")
     if not require_reviewed and not require_verified:
         return issues
+    # The acceptance-gate columns live in the nodes table whose version this is.
+    check_schema_version(db_path)
     # Contradiction issues use a display ID made from all of their members;
     # acceptance applies to every member rather than to that composite string.
     issue_members: dict[int, list[str]] = {}

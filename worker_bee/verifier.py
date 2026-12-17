@@ -11,6 +11,7 @@ from pathlib import Path
 
 from worker_bee.tracer import trace_belief
 from worker_bee.diagnostics import get_logger
+from worker_bee.schema import check_schema_version
 
 logger = get_logger(__name__)
 
@@ -213,6 +214,7 @@ def verify_unverified(
 
 def _find_unverified_gated(db_path: str) -> list[str]:
     """Find gated beliefs that haven't been verified yet."""
+    check_schema_version(db_path)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
 
