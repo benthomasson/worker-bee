@@ -42,6 +42,11 @@ def run_pipeline(
     runs use ``<db_path>.progress.json`` and resume it automatically; dry runs
     do not create a checkpoint.  Progress mode checkpoints items serially after
     each response; failed responses are recorded but retried on resume.
+
+    Failures are contained per issue: a prompt that cannot be built, or a
+    dispatch that raises, becomes an error ``Response`` for that issue only.
+    Completed results are returned for every other issue, in extraction order,
+    instead of the whole run aborting.
     """
     # Configure and validate the workspace before any database or checkpoint
     # filesystem access.  This keeps extraction and progress handling under the
@@ -127,13 +132,29 @@ def _run_pipeline(
     except (TypeError, ValueError):
         accepts_workspace = False
     all_prompts = []
+    failures: dict[str, dict] = {}
     for issue in extracted_issues:
-        # Preserve compatibility with injected legacy prompt builders that do
-        # not accept the workspace keyword.
-        if accepts_workspace:
-            prompt = build_prompt(issue, workspace_root=workspace_root)
-        else:
-            prompt = build_prompt(issue)
+        try:
+            # Preserve compatibility with injected legacy prompt builders that
+            # do not accept the workspace keyword.
+            if accepts_workspace:
+                prompt = build_prompt(issue, workspace_root=workspace_root)
+            else:
+                prompt = build_prompt(issue)
+        except Exception as exc:
+            # Prompt assembly is per-issue work, so a failure on one issue must
+            # not discard the prompts (or responses) built for the others.
+            logger.error(
+                "pipeline prompt build failed: [%s] %s: %s: %s",
+                issue.get("type"), issue.get("belief_id"), type(exc).__name__, exc,
+            )
+            print(
+                f"\nPrompt build failed: [{issue['type']}] {issue['belief_id']}: "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            failures[_issue_key(issue)] = _failure_result(issue, model, exc)
+            continue
         all_prompts.append((issue, prompt))
 
     # A checkpoint is reusable only when it describes the exact current issue
@@ -147,12 +168,19 @@ def _run_pipeline(
             prompts.append((issue, prompt))
 
     if not all_prompts:
+        if failures:
+            # Every issue failed during prompt assembly.  Report them as
+            # per-item error results rather than claiming nothing was found.
+            logger.info(
+                "pipeline: all %d issue(s) failed during prompt assembly", len(failures)
+            )
+            return _ordered_results(extracted_issues, list(failures.values()), saved)
         print("No issues found.", file=sys.stderr)
         logger.info("pipeline: no actionable issues found in %s", db_path)
         return []
     if not prompts and progress_path:
         logger.info("pipeline: all %d issue(s) already completed in checkpoint", len(extracted_issues))
-        return [_result_from_saved(saved[_issue_key(issue)]) for issue in extracted_issues]
+        return _ordered_results(extracted_issues, list(failures.values()), saved)
 
     print(f"Found {len(prompts)} issue(s).", file=sys.stderr)
     logger.info("pipeline: dispatching %d of %d issue(s)", len(prompts), len(all_prompts))
@@ -168,18 +196,23 @@ def _run_pipeline(
             print(f"{'='*60}")
             print(prompt)
             results.append({"issue": issue, "prompt": prompt, "response": None})
+        if failures:
+            results.extend(failures.values())
+            results = _ordered_results(extracted_issues, results, {})
         return results
 
     print(f"\nDispatching {len(prompts)} prompt(s) (max_workers={max_workers})...", file=sys.stderr)
     results = []
     if progress_path is None:
-        responses = dispatch_batch(prompts, model=model, max_workers=max_workers)
+        responses = _dispatch_isolated(prompts, model=model, max_workers=max_workers)
     else:
         # Process one item at a time so a durable checkpoint is written after
         # every response. Failed items remain retryable on the next invocation.
         responses = []
         for issue, prompt in prompts:
-            response = dispatch_batch([(issue, prompt)], model=model, max_workers=1)[0][1]
+            response = _dispatch_isolated(
+                [(issue, prompt)], model=model, max_workers=1
+            )[0][1]
             result = {"issue": issue, "prompt": prompt, "response": response}
             # Record both successes and failures.  A failure remains retryable
             # because resume excludes error responses from the completed set.
@@ -201,19 +234,112 @@ def _run_pipeline(
         print(resp.text)
         results.append({"issue": issue, "prompt": prompt, "response": resp})
 
+    if failures:
+        # Prompt failures are per-item results too, so completed work from the
+        # remaining issues is preserved instead of being discarded.
+        results.extend(failures.values())
     if progress_path is not None and saved:
         # Include completed earlier items in current extraction order, ignoring
         # stale checkpoint entries for issues no longer present.
-        current = {_issue_key(result["issue"]): result for result in results}
-        results = []
-        for issue in extracted_issues:
-            key = _issue_key(issue)
-            if key in current:
-                results.append(current[key])
-            elif key in saved:
-                results.append(_result_from_saved(saved[key]))
+        results = _ordered_results(extracted_issues, results, saved)
+    elif failures:
+        results = _ordered_results(extracted_issues, results, {})
     logger.info("pipeline finished: %d result(s)", len(results))
     return results
+
+
+def _ordered_results(
+    extracted_issues: list[dict],
+    results: list[dict],
+    saved: dict,
+) -> list[dict]:
+    """Return per-issue results in extraction order.
+
+    Fresh results win over checkpointed ones; issues with neither are omitted
+    rather than aborting the run.
+    """
+    current = {_issue_key(result["issue"]): result for result in results}
+    ordered = []
+    for issue in extracted_issues:
+        key = _issue_key(issue)
+        if key in current:
+            ordered.append(current[key])
+        elif key in saved:
+            ordered.append(_result_from_saved(saved[key]))
+    return ordered
+
+
+def _failure_result(issue: dict, model: str, exc: Exception) -> dict:
+    """Represent a per-item processing failure as an ordinary error result."""
+    response = Response(
+        text="",
+        model=model,
+        prompt_tokens=0,
+        completion_tokens=0,
+        error=f"{type(exc).__name__}: {exc}",
+    )
+    return {"issue": issue, "prompt": "", "response": response}
+
+
+def _dispatch_isolated(
+    prompts: list[tuple[dict, str]],
+    *,
+    model: str,
+    max_workers: int,
+) -> list[tuple[dict, Response]]:
+    """Dispatch prompts while containing failures to the failing item.
+
+    ``dispatch_batch`` already turns per-item errors into error responses. This
+    wrapper additionally survives a batch layer that raises (for example a
+    custom dispatcher or an out-of-memory thread pool) and one that returns
+    fewer results than it was given, so one bad item cannot terminate the whole
+    run or silently drop the others.
+    """
+    try:
+        responses = dispatch_batch(prompts, model=model, max_workers=max_workers)
+    except Exception as exc:
+        logger.error(
+            "pipeline batch dispatch failed: %s: %s; retrying per item",
+            type(exc).__name__, exc,
+        )
+        responses = []
+    else:
+        # A short batch response would otherwise truncate ``zip`` and lose the
+        # results of the remaining issues.
+        if len(responses) == len(prompts):
+            return responses
+        logger.error(
+            "pipeline batch dispatch returned %d result(s) for %d prompt(s); "
+            "redispatching the remainder per item",
+            len(responses), len(prompts),
+        )
+        responses = list(responses)
+    results = list(responses)
+    # ``dispatch_batch`` returns input-ordered results, so anything past the
+    # returned prefix still needs a (possibly isolated) dispatch attempt.
+    for item in prompts[len(results):]:
+        try:
+            results.extend(dispatch_batch([item], model=model, max_workers=1))
+        except Exception as exc:
+            logger.error(
+                "pipeline dispatch failed: [%s] %s: %s: %s",
+                item[0].get("type"), item[0].get("belief_id"), type(exc).__name__, exc,
+            )
+            results.append(_error_dispatch_result(item, model, exc))
+    return results
+
+
+def _error_dispatch_result(
+    item: tuple[dict, str], model: str, exc: Exception
+) -> tuple[dict, Response]:
+    issue, _prompt = item
+    return issue, Response(
+        text="",
+        model=model,
+        prompt_tokens=0,
+        completion_tokens=0,
+        error=f"{type(exc).__name__}: {exc}",
+    )
 
 
 def _pipeline_workspace_root(

@@ -66,13 +66,15 @@ def test_run_pipeline_uses_dispatch_batch_and_preserves_order(tmp_path):
 
     with (
         patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.filter_acceptance_gates", side_effect=lambda _db, issues, **kwargs: issues),
         patch("worker_bee.pipeline.build_prompt", side_effect=lambda issue: f"prompt for {issue['belief_id']}"),
         patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch) as mock_batch,
     ):
         db = _create_tmp_db(tmp_path)
         results = run_pipeline(db, model="test")
 
-    assert mock_batch.call_count >= 1
+    # Checkpointed runs dispatch one item at a time so progress is durable.
+    assert mock_batch.call_count == 3
     _, batch_kwargs = mock_batch.call_args
     assert batch_kwargs.get("model") == "test"
     assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
@@ -81,6 +83,36 @@ def test_run_pipeline_uses_dispatch_batch_and_preserves_order(tmp_path):
         "answer for b-two",
         "answer for b-three",
     ]
+
+
+def test_run_pipeline_without_checkpoint_dispatches_one_batch():
+    from worker_bee.pipeline import _run_pipeline
+
+    def fake_batch(prompts, **kwargs):
+        return [(issue, _ok_response(issue["belief_id"])) for issue, _ in prompts]
+
+    with (
+        patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.filter_acceptance_gates", side_effect=lambda _db, issues, **kwargs: issues),
+        patch("worker_bee.pipeline.build_prompt", side_effect=lambda issue: f"prompt for {issue['belief_id']}"),
+        patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch) as mock_batch,
+    ):
+        results = _run_pipeline(
+            "brain.db",
+            model="test",
+            dry_run=False,
+            max_workers=2,
+            progress_file=None,
+            resume=False,
+            require_reviewed=False,
+            require_verified=False,
+        )
+
+    assert mock_batch.call_count == 1
+    _, batch_kwargs = mock_batch.call_args
+    assert batch_kwargs.get("model") == "test"
+    assert batch_kwargs.get("max_workers") == 2
+    assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
 
 
 def test_run_pipeline_acceptance_gates_filter_before_prompt_and_dispatch(tmp_path):
@@ -135,6 +167,7 @@ def test_run_pipeline_defaults_to_restart_safe_checkpoint(tmp_path):
 
     with (
         patch("worker_bee.pipeline.extract", return_value=[ISSUES[0]]),
+        patch("worker_bee.pipeline.filter_acceptance_gates", side_effect=lambda _db, issues, **kwargs: issues),
         patch("worker_bee.pipeline.build_prompt", return_value="prompt"),
         patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch),
     ):
@@ -157,8 +190,15 @@ def test_run_pipeline_keeps_failed_items_with_error(tmp_path):
     def fake_batch(prompts, **kwargs):
         return [(issue, responses[issue["belief_id"]]) for issue, _ in prompts]
 
+    def fake_batch(prompts, **kwargs):
+        (issue, _), = prompts
+        if issue["belief_id"] == "b-two":
+            return [(issue, bad)]
+        return [(issue, _ok_response(issue["belief_id"]))]
+
     with (
         patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.filter_acceptance_gates", side_effect=lambda _db, issues, **kwargs: issues),
         patch("worker_bee.pipeline.build_prompt", side_effect=lambda issue: f"prompt for {issue['belief_id']}"),
         patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch),
     ):
@@ -382,6 +422,124 @@ def test_progress_rejects_mismatched_item_key(tmp_path):
             assert "does not match" in str(exc)
         else:
             raise AssertionError("expected key consistency error")
+
+
+def test_run_pipeline_isolates_issue_that_raises_during_dispatch(tmp_path):
+    def fake_batch(prompts, **kwargs):
+        (issue, _), = prompts
+        if issue["belief_id"] == "b-two":
+            raise RuntimeError("boom")
+        return [(issue, _ok_response(issue["belief_id"]))]
+
+    with (
+        patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.build_prompt", side_effect=lambda issue: f"prompt for {issue['belief_id']}"),
+        patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch) as dispatch,
+    ):
+        results = run_pipeline("brain.db", model="test", progress_file=tmp_path / "progress.json")
+
+    # The raising issue becomes an error result and later issues still dispatch
+    # (the raising item is retried once through the per-item fallback).
+    assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
+    assert results[0]["response"].error is None
+    assert "boom" in results[1]["response"].error
+    assert results[2]["response"].error is None
+    dispatched = [call.args[0][0][0]["belief_id"] for call in dispatch.call_args_list]
+    assert dispatched == ["b-one", "b-two", "b-two", "b-three"]
+
+
+def test_run_pipeline_isolates_issue_that_fails_prompt_building():
+    def fake_prompt(issue, **kwargs):
+        if issue["belief_id"] == "b-two":
+            raise ValueError("unbuildable prompt")
+        return f"prompt for {issue['belief_id']}"
+
+    with (
+        patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.build_prompt", side_effect=fake_prompt),
+        patch("worker_bee.pipeline.dispatch_batch", side_effect=lambda prompts, **kwargs: [
+            (issue, _ok_response(issue["belief_id"])) for issue, _ in prompts
+        ]) as dispatch,
+    ):
+        results = run_pipeline("brain.db", dry_run=True)
+
+    assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
+    assert [r["prompt"] for r in results] == [
+        "prompt for b-one", "", "prompt for b-three"
+    ]
+    assert results[1]["response"].error == "ValueError: unbuildable prompt"
+    dispatch.assert_not_called()
+
+
+def test_dispatch_isolated_falls_back_to_per_item_when_batch_raises():
+    from worker_bee.pipeline import _dispatch_isolated
+
+    calls = []
+
+    def fake_batch(prompts, **kwargs):
+        calls.append([issue["belief_id"] for issue, _ in prompts])
+        if len(prompts) > 1:
+            raise RuntimeError("batch boom")
+        (issue, _), = prompts
+        if issue["belief_id"] == "b-two":
+            raise RuntimeError("item boom")
+        return [(issue, _ok_response(issue["belief_id"]))]
+
+    prompts = [(issue, f"prompt for {issue['belief_id']}") for issue in ISSUES]
+    with patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch):
+        results = _dispatch_isolated(prompts, model="test", max_workers=1)
+
+    assert calls[0] == ["b-one", "b-two", "b-three"]
+    assert [issue["belief_id"] for issue, _ in results] == ["b-one", "b-two", "b-three"]
+    assert results[0][1].error is None
+    assert "item boom" in results[1][1].error
+    assert results[2][1].error is None
+
+
+def test_dispatch_isolated_redispatch_when_batch_returns_short_results():
+    from worker_bee.pipeline import _dispatch_isolated
+
+    def fake_batch(prompts, **kwargs):
+        if len(prompts) > 1:
+            # Only the first result comes back; the rest must be recovered.
+            return [(prompts[0][0], _ok_response(prompts[0][0]["belief_id"]))]
+        (issue, _), = prompts
+        return [(issue, _ok_response(issue["belief_id"]))]
+
+    prompts = [(issue, f"prompt for {issue['belief_id']}") for issue in ISSUES]
+    with patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch):
+        results = _dispatch_isolated(prompts, model="test", max_workers=1)
+
+    assert [issue["belief_id"] for issue, _ in results] == ["b-one", "b-two", "b-three"]
+    assert [response.error for _, response in results] == [None, None, None]
+
+
+def test_run_pipeline_reports_all_issues_when_every_dispatch_fails():
+    def fake_batch(prompts, **kwargs):
+        raise RuntimeError("provider down")
+
+    with (
+        patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.build_prompt", side_effect=lambda issue: f"prompt for {issue['belief_id']}"),
+        patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch),
+    ):
+        results = run_pipeline("brain.db", model="test")
+
+    assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
+    assert all("provider down" in r["response"].error for r in results)
+
+
+def test_run_pipeline_returns_error_results_when_every_prompt_fails():
+    with (
+        patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.build_prompt", side_effect=OSError("source exploded")),
+        patch("worker_bee.pipeline.dispatch_batch") as dispatch,
+    ):
+        results = run_pipeline("brain.db", model="test")
+
+    assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
+    assert all("source exploded" in r["response"].error for r in results)
+    dispatch.assert_not_called()
 
 
 def test_dispatch_batch_defaults_to_single_worker():
