@@ -200,8 +200,8 @@ def built_wheel(build_tree) -> WheelBuild:
 def test_optional_provider_extras_are_declared_in_project_metadata():
     optional = _pyproject()["project"]["optional-dependencies"]
 
-    assert optional["api"] == ["langchain-anthropic>=0.3"]
-    assert optional["vertex"] == ["langchain-google-vertexai>=2.0"]
+    assert optional["api"] == ["anthropic>=0.40", "langchain-anthropic>=0.3"]
+    assert optional["vertex"] == ["anthropic>=0.40", "langchain-google-vertexai>=2.0"]
     assert optional["langfuse"] == ["langfuse>=2.0"]
 
 
@@ -210,11 +210,9 @@ def test_ftl_reasons_is_a_plain_requirement_not_a_sibling_path():
     config = _pyproject()
 
     requirement = _declared_requirement("ftl-reasons")
-    # Pinned to a fixed index version, not to a checkout or a floating range.
     _pinned_version(requirement)
     assert " @ " not in requirement
     assert "://" not in requirement
-    # A [tool.uv.sources] pin to ../ftl-reasons would make installs sibling-dependent.
     assert "sources" not in config.get("tool", {}).get("uv", {})
 
 
@@ -237,7 +235,6 @@ def test_test_extra_can_build_a_wheel_on_the_declared_python_floor():
 
     assert "wheel" in test_extra
     assert any(requirement.startswith("setuptools>=") for requirement in test_extra)
-    # ``tomllib`` is stdlib only from 3.11, so 3.10 runs need the backport.
     assert any(
         requirement.startswith("tomli;python_version") for requirement in test_extra
     )
@@ -253,7 +250,6 @@ def test_wheel_packages_only_the_worker_bee_package(built_wheel):
     top_level = built_wheel.top_level()
 
     assert "worker_bee" in top_level
-    # ``tests``/``scripts`` exist in the build tree, so their absence is real.
     assert "tests" not in top_level
     assert "scripts" not in top_level
     assert "reasons" not in top_level
@@ -275,17 +271,33 @@ def test_wheel_declares_ftl_reasons_as_an_install_time_requirement(built_wheel):
         if line.startswith("Requires-Dist: ftl-reasons")
     ]
 
-    # Not an exact string match against the pyproject spelling: setuptools is
-    # free to normalise the requirement, and a marker may be appended later.
     assert requirements, "the wheel metadata declares no ftl-reasons requirement"
     (declared,) = requirements
     assert re.fullmatch(
         rf"Requires-Dist: {re.escape(name)}(\s*==\s*{re.escape(pinned)}|{re.escape(pinned)}).*",
         declared,
     ), declared
-    # A direct reference would mean pip needs the sibling checkout to install.
     assert " @ " not in declared
     assert "file://" not in declared
+
+
+def test_guarded_provider_imports_are_declared_in_an_extra():
+    """Every guarded third-party import in llm.py must be pinned by an extra."""
+    project = _pyproject()["project"]
+    declared = {
+        requirement.split(">=")[0].split("==")[0].strip()
+        for requirements in project["optional-dependencies"].values()
+        for requirement in requirements
+    }
+
+    guarded = {"anthropic": "anthropic", "langchain_anthropic": "langchain-anthropic"}
+    llm_source = (ROOT / "worker_bee" / "llm.py").read_text()
+    for module, distribution in guarded.items():
+        assert f"import {module}" in llm_source or f"from {module}" in llm_source
+        assert distribution in declared, (
+            f"{module} is imported by worker_bee/llm.py but {distribution} "
+            "is not declared in any optional-dependencies group"
+        )
 
 
 def test_wheel_metadata_contains_provider_extra_requirements(build_tree, tmp_path):
@@ -299,7 +311,9 @@ def test_wheel_metadata_contains_provider_extra_requirements(build_tree, tmp_pat
         dist_info = Path(build_meta.prepare_metadata_for_build_wheel(str(metadata_dir)))
     metadata = (metadata_dir / dist_info / "METADATA").read_text(encoding="utf-8")
 
+    assert 'Requires-Dist: anthropic>=0.40; extra == "api"' in metadata
     assert 'Requires-Dist: langchain-anthropic>=0.3; extra == "api"' in metadata
+    assert 'Requires-Dist: anthropic>=0.40; extra == "vertex"' in metadata
     assert 'Requires-Dist: langchain-google-vertexai>=2.0; extra == "vertex"' in metadata
     assert 'Requires-Dist: langfuse>=2.0; extra == "langfuse"' in metadata
 

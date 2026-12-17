@@ -180,7 +180,7 @@ Persistent notes (`.worker-bee/notes.jsonl`) survive across sessions. The bee re
 - At least one LLM backend:
   - [Ollama](https://ollama.com/) with a 64K+ context model (e.g. Qwen 3 27B)
   - [OpenAI API key](https://platform.openai.com/) (`pip install openai`)
-  - [Anthropic API key](https://console.anthropic.com/) (`pip install anthropic`)
+  - [Anthropic API key](https://console.anthropic.com/) (`pip install "ftl-worker-bee[api]"`)
 - A [reasons.db](https://github.com/benthomasson/ftl-reasons) belief database
 - [ftl-reasons](https://github.com/benthomasson/ftl-reasons) (installed automatically)
 
