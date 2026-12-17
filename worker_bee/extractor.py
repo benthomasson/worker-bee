@@ -8,6 +8,7 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+from worker_bee import sqlite_utils
 from worker_bee.diagnostics import get_logger
 from worker_bee.query_plan import QueryPlanStep, explain_query_plan
 
@@ -138,7 +139,7 @@ def filter_acceptance_gates(
     # Keep each query below SQLite's usual host-parameter limit.  This also
     # avoids making acceptance depend on a connection-specific limit.
     batch_size = 900
-    with sqlite3.connect(str(db_path)) as conn:
+    with sqlite_utils.connect(db_path) as conn:
         id_list = list(ids)
         for start in range(0, len(id_list), batch_size):
             batch = id_list[start:start + batch_size]
@@ -221,7 +222,7 @@ def _find_gated(db_path: str) -> list[dict]:
     Only nodes whose ``verified_at`` is NULL or empty are considered; a node
     that has been verified is not reported even if an antecedent is OUT.
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite_utils.connect(db_path)
     conn.row_factory = sqlite3.Row
     rows = conn.execute(FIND_GATED_SQL).fetchall()
 
@@ -296,7 +297,7 @@ def _find_gated(db_path: str) -> list[dict]:
 
 def _find_contradictions(db_path: str) -> list[dict]:
     """Find nogoods where all member nodes are still IN."""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite_utils.connect(db_path)
     conn.row_factory = sqlite3.Row
     rows = conn.execute(NOGOODS_SQL).fetchall()
 
@@ -350,7 +351,7 @@ def _find_contradictions(db_path: str) -> list[dict]:
 
 def _find_stale(db_path: str) -> list[dict]:
     """Find nodes whose source files may have changed since derivation."""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite_utils.connect(db_path)
     conn.row_factory = sqlite3.Row
     rows = conn.execute(FIND_STALE_SQL).fetchall()
     conn.close()
@@ -379,7 +380,7 @@ def _find_unreviewed(db_path: str) -> list[dict]:
 
     Nodes whose ``created_at`` is empty are skipped as well as reviewed ones.
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite_utils.connect(db_path)
     conn.row_factory = sqlite3.Row
     rows = conn.execute(FIND_UNREVIEWED_SQL).fetchall()
     conn.close()
