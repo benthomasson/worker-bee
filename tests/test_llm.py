@@ -518,28 +518,74 @@ def test_anthropic_provider_sdk_usage_without_cache_is_known():
     assert summary["output_tokens"] == 2
 
 
+_SDK_USAGE_FIELDS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
+
+
+def _sdk_usage_model(**kwargs):
+    """Build an SDK ``Usage`` instance, or skip when the version cannot.
+
+    ``anthropic`` is not a declared dependency (it only arrives transitively via
+    the optional ``api`` extra), so the installed SDK version — and therefore
+    the shape of its ``Usage`` model — varies across environments.  These
+    real-SDK tests must skip rather than fail when the installed version has no
+    prompt-cache usage fields or rejects the keyword arguments.  The SDK-object
+    *shape* the accounting code depends on is pinned by the ``SimpleNamespace``
+    tests above, so skipping here loses no coverage.
+    """
+    try:
+        import anthropic
+    except ImportError as exc:
+        # Any ImportError counts, not just ModuleNotFoundError: an installed but
+        # broken SDK (missing transitive dependency) must also skip instead of
+        # failing the suite.  ``pytest.importorskip`` re-raises non-module
+        # ImportErrors on newer pytest versions, so it cannot be used here.
+        pytest.skip(f"anthropic SDK is not importable: {exc}")
+    usage_model = getattr(getattr(anthropic, "types", None), "Usage", None)
+    if usage_model is None:
+        pytest.skip("installed anthropic SDK exposes no anthropic.types.Usage")
+    fields = getattr(usage_model, "model_fields", None)
+    if fields is None:
+        fields = getattr(usage_model, "__fields__", None)
+    if fields is not None and not set(_SDK_USAGE_FIELDS) <= set(fields):
+        pytest.skip("installed anthropic SDK Usage lacks prompt-cache fields")
+    try:
+        return usage_model(**kwargs)
+    except (TypeError, ValueError) as exc:  # pydantic validation / signature change
+        pytest.skip(f"installed anthropic SDK Usage rejected {kwargs}: {exc}")
+
+
 def test_real_anthropic_sdk_usage_without_cache_is_known():
     """Use the installed SDK's Usage model, whose cache fields default to None."""
-    anthropic = pytest.importorskip("anthropic")
+    usage = _sdk_usage_model(input_tokens=12, output_tokens=5)
 
-    usage = anthropic.types.Usage(input_tokens=12, output_tokens=5)
+    # The motivating bug: the cache counters always exist on the model but are
+    # unset when caching is off, and an unset counter must not mark a fully
+    # measured call unknown.
     cache_fields = (
-        usage.cache_creation_input_tokens,
-        usage.cache_read_input_tokens,
+        getattr(usage, "cache_creation_input_tokens", None),
+        getattr(usage, "cache_read_input_tokens", None),
     )
-    assert cache_fields == (None, None)
+    assert all(value in (None, 0) for value in cache_fields)
     assert llm._anthropic_usage(usage) == (12, 5, True)
 
 
 def test_real_anthropic_sdk_usage_with_cache_is_known_and_added():
-    anthropic = pytest.importorskip("anthropic")
-
-    usage = anthropic.types.Usage(
+    usage = _sdk_usage_model(
         input_tokens=12,
         output_tokens=5,
         cache_creation_input_tokens=4,
         cache_read_input_tokens=6,
     )
+    if (
+        getattr(usage, "cache_creation_input_tokens", None),
+        getattr(usage, "cache_read_input_tokens", None),
+    ) != (4, 6):
+        pytest.skip("installed anthropic SDK Usage dropped prompt-cache kwargs")
     assert llm._anthropic_usage(usage) == (22, 5, True)
 
 

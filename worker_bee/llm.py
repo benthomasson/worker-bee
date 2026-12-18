@@ -12,6 +12,19 @@ Responses API instead, without LangChain or Langfuse.
 
 Cost tracking: CLI models use --output-format json to capture token
 counts and costs. Use get_cost_summary() to retrieve accumulated stats.
+
+Usage accounting is provider-agnostic: input/output counts are read from
+whatever shape the provider exposes (dict or SDK object, ``input_tokens`` or
+``prompt_tokens``), and Anthropic's disjoint prompt-cache counters
+(``cache_creation_input_tokens``/``cache_read_input_tokens``) are added to the
+input count on every path -- CLI JSON, LangChain metadata, and the Anthropic
+SDK. A call whose usage is missing or malformed still counts, but is flagged in
+``usage_unknown_calls`` instead of being presented as a measured zero.
+
+Note for consumers comparing against older releases: the LangChain 'api:' path
+now folds those cache counters into ``input_tokens``. Releases before this
+change recorded only ``input_tokens`` there, so input totals for cached
+Anthropic requests will be higher (and more accurate) than before.
 """
 
 import json
