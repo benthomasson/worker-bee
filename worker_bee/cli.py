@@ -11,8 +11,41 @@ from worker_bee.diagnostics import configure_logging, get_logger
 # a ``__main__`` logger.
 logger = get_logger("worker_bee.cli")
 
+#: Subcommands whose handlers actually consume ``args.verbose``.
+VERBOSE_COMMANDS = ("review", "verify", "fix", "edit", "prompt", "chat")
+
+#: Spellings of the global verbosity flag.
+_VERBOSE_FLAGS = ("--verbose", "-v")
+
+
+def _hoist_verbose_flag(argv: list[str]) -> list[str]:
+    """Move a trailing ``--verbose``/``-v`` in front of the subcommand.
+
+    ``--verbose`` is registered on the top-level parser, so argparse expects it
+    before the subcommand.  It used to be a per-subcommand option, which made
+    ``worker-bee fix db belief --verbose`` valid; hoisting keeps that spelling
+    working instead of failing with "unrecognized arguments".
+    """
+    if not any(flag in argv for flag in _VERBOSE_FLAGS):
+        return argv
+    remaining: list[str] = []
+    hoisted = 0
+    seen_terminator = False
+    for token in argv:
+        if token == "--":
+            seen_terminator = True
+        if not seen_terminator and token in _VERBOSE_FLAGS:
+            hoisted += 1
+            continue
+        remaining.append(token)
+    if not hoisted:
+        return argv
+    return ["--verbose"] + remaining
+
 
 def _main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    argv = _hoist_verbose_flag(argv)
     parser = argparse.ArgumentParser(
         prog="worker-bee",
         description="Belief-driven orchestrator for small-context worker bees",
@@ -33,7 +66,9 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--verbose", "-v",
         action="store_true",
-        help="Print full prompts, tool calls, and results",
+        help="Print full prompts, tool calls, and results "
+             f"(applies to {', '.join(VERBOSE_COMMANDS)}; "
+             "a global flag, so place it before the subcommand)",
     )
 
     subparsers = parser.add_subparsers(dest="command")
@@ -175,6 +210,13 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     logger.debug("command=%s", args.command)
+
+    if args.verbose and args.command not in VERBOSE_COMMANDS:
+        print(
+            f"Note: --verbose has no effect for '{args.command}' "
+            f"(it applies to {', '.join(VERBOSE_COMMANDS)})",
+            file=sys.stderr,
+        )
 
     if args.command == "extract":
         from worker_bee.extractor import extract

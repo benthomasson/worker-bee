@@ -94,6 +94,47 @@ def test_verbose_is_registered_once_on_the_top_level_parser(capsys):
         assert "--verbose" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("argv, target", [
+    (["review", "brain.db", "--verbose"], "worker_bee.reviewer.review_unreviewed"),
+    (["verify", "brain.db", "belief", "-v"], "worker_bee.verifier.verify_belief"),
+    (["verify", "brain.db", "--verbose"], "worker_bee.verifier.verify_unverified"),
+    (["fix", "brain.db", "belief", "--verbose"], "worker_bee.fixer.fix_belief"),
+    (["edit", "task", "-v"], "worker_bee.editor.run_edit_loop"),
+    (["prompt", "task", "--verbose"], "worker_bee.editor.run_edit_loop"),
+    (["chat", "--verbose"], "worker_bee.chat.run_chat"),
+])
+def test_trailing_verbose_is_still_accepted_before_and_after_the_subcommand(argv, target):
+    with patch(target) as command:
+        assert main(argv) == 0
+    assert command.call_args.kwargs["verbose"] is True
+
+
+@pytest.mark.parametrize("argv, target", [
+    (["extract", "brain.db", "--verbose"], "worker_bee.extractor.extract"),
+    (["trace", "brain.db", "belief", "-v"], "worker_bee.tracer.trace_belief"),
+    (["summarize", "session.jsonl", "--verbose"], "worker_bee.summarizer.summarize_log"),
+    (["run", "brain.db", "--verbose"], "worker_bee.pipeline.run_pipeline"),
+])
+def test_verbose_is_accepted_but_ignored_for_commands_without_verbosity(argv, target, capsys):
+    with patch(target) as command:
+        assert main(argv) == 0
+    assert "verbose" not in command.call_args.kwargs
+    assert "--verbose has no effect" in capsys.readouterr().err
+
+
+def test_verbose_note_is_not_printed_for_commands_that_honor_it(capsys):
+    with patch("worker_bee.chat.run_chat"):
+        assert main(["--verbose", "chat"]) == 0
+    assert "--verbose has no effect" not in capsys.readouterr().err
+
+
+def test_verbose_after_double_dash_stays_positional():
+    with patch("worker_bee.editor.run_edit_loop") as command:
+        assert main(["prompt", "--", "--verbose"]) == 0
+    assert command.call_args.args[0] == "--verbose"
+    assert command.call_args.kwargs["verbose"] is False
+
+
 def test_verify_help_describes_retract_flag(capsys):
     with pytest.raises(SystemExit) as exc_info:
         main(["verify", "--help"])
