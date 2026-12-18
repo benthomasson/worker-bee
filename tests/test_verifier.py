@@ -148,6 +148,26 @@ def test_verify_belief_sends_unwrapped_response_instruction():
     assert "```" not in prompt
 
 
+def test_verify_belief_forwards_max_turns_to_edit_loop():
+    """verify keeps its 20-turn default and forwards 0 as unlimited."""
+    from worker_bee import verifier
+
+    trace = SimpleNamespace(
+        belief_id="test-belief", belief_text="some claim", source="summary.md",
+        code_refs=[], code_found=[], code_missing=[], summary_text="summary",
+    )
+    session = SimpleNamespace(steps=[SimpleNamespace(text="not JSON")])
+    with patch.object(verifier, "trace_belief", return_value=trace), \
+         patch.object(verifier, "_guess_project_dir", return_value=None), \
+         patch.object(verifier, "_update_db"), \
+         patch("worker_bee.editor.run_edit_loop", return_value=session) as run_loop:
+        verifier.verify_belief("reasons.db", "test-belief")
+        assert run_loop.call_args.kwargs["max_turns"] == 20
+
+        verifier.verify_belief("reasons.db", "test-belief", max_turns=0)
+        assert run_loop.call_args.kwargs["max_turns"] == 0
+
+
 @pytest.mark.parametrize("value", ['"true"', "1", "null", "[]", "{}"])
 def test_parse_verify_response_rejects_non_boolean_verdict(value):
     response = f'{{"verified": {value}, "evidence": "invalid"}}'

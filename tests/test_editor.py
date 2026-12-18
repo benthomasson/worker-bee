@@ -1,8 +1,10 @@
-"""Tests for edit-session logging."""
+"""Tests for the edit loop: session logging, memory refreshes, and turn caps."""
 
 import json
 from datetime import datetime as real_datetime
 from pathlib import Path
+
+import pytest
 
 from worker_bee import editor
 from worker_bee.llm import ChatResponse, TextBlock, ToolUseBlock
@@ -110,6 +112,8 @@ def test_run_edit_loop_refreshes_memory_after_note_mutation(tmp_path, monkeypatc
 
 def test_run_edit_loop_is_uncapped_by_default(tmp_path, monkeypatch):
     """Default max_turns must not stop long refactorings at 20 turns."""
+    # Isolate the notes store so list_memory never reads real CWD state.
+    monkeypatch.setattr(editor, "DEFAULT_NOTES_PATH", str(tmp_path / "notes.jsonl"))
     turns = 25
     responses = iter(
         [ChatResponse(
@@ -129,6 +133,7 @@ def test_run_edit_loop_is_uncapped_by_default(tmp_path, monkeypatch):
 
 
 def test_run_edit_loop_stops_at_explicit_max_turns(tmp_path, monkeypatch):
+    monkeypatch.setattr(editor, "DEFAULT_NOTES_PATH", str(tmp_path / "notes.jsonl"))
     responses = iter([
         ChatResponse(
             content=[ToolUseBlock(f"tool-{i}", "list_memory", {})],
@@ -143,6 +148,14 @@ def test_run_edit_loop_stops_at_explicit_max_turns(tmp_path, monkeypatch):
 
     assert session.completed is False
     assert session.turns_used == 2
+
+
+def test_run_edit_loop_rejects_negative_max_turns(tmp_path):
+    with pytest.raises(ValueError, match="max_turns must be >= 0"):
+        editor.run_edit_loop(
+            "test", model="test", max_turns=-1, log_dir=tmp_path,
+            workspace_root=tmp_path,
+        )
 
 
 def test_tool_result_event_records_explicit_status(tmp_path):

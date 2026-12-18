@@ -138,6 +138,47 @@ def test_edit_command_forwards_explicit_max_turns():
     assert run.call_args.kwargs["max_turns"] == 7
 
 
+def test_fix_command_defaults_to_no_turn_cap():
+    with patch("worker_bee.fixer.fix_belief") as fix:
+        assert main(["fix", "brain.db", "belief", "--dry-run"]) == 0
+    assert fix.call_args.kwargs["max_turns"] == 0
+
+
+def test_fix_command_forwards_explicit_max_turns():
+    with patch("worker_bee.fixer.fix_belief") as fix:
+        assert main(["fix", "brain.db", "belief", "--dry-run", "--max-turns", "4"]) == 0
+    assert fix.call_args.kwargs["max_turns"] == 4
+
+
+def test_chat_command_defaults_to_no_turn_cap():
+    with patch("worker_bee.chat.run_chat") as chat:
+        assert main(["chat", "--dry-run"]) == 0
+    assert chat.call_args.kwargs["max_turns"] == 0
+
+
+def test_chat_command_forwards_explicit_max_turns():
+    with patch("worker_bee.chat.run_chat") as chat:
+        assert main(["chat", "--dry-run", "--max-turns", "3"]) == 0
+    assert chat.call_args.kwargs["max_turns"] == 3
+
+
+def test_verify_zero_max_turns_is_forwarded_as_unlimited():
+    with patch("worker_bee.verifier.verify_belief") as verify:
+        verify.return_value.verified = None
+        assert main(["verify", "brain.db", "belief", "--max-turns", "0"]) == 0
+    assert verify.call_args.kwargs["max_turns"] == 0
+
+
+def test_verify_help_documents_zero_max_turns(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        main(["verify", "--help"])
+    assert exc_info.value.code == 0
+    output = " ".join(capsys.readouterr().out.split())
+    assert "--max-turns" in output
+    assert "0 = unlimited" in output
+    assert "default: 20" in output
+
+
 def test_argparse_errors_keep_status_two():
     with pytest.raises(SystemExit) as exc_info:
         main(["extract"])

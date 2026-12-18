@@ -292,13 +292,22 @@ def run_edit_loop(
     when evicting old messages from the context window.
 
     ``max_turns`` caps the number of turns; ``0`` (the default) leaves the
-    loop uncapped so long multi-file refactorings are not cut short. The
-    context guard and interrupts still bound the session.
+    loop uncapped so long multi-file refactorings are not cut short. When
+    ``num_ctx`` is supplied the context guard bounds the session as well;
+    without ``num_ctx`` there is no guard, so an uncapped session runs until
+    the model stops calling tools or the session is interrupted.
 
     ``read_only_paths`` grants read-only access to directories outside the
     workspace: read_file, grep, and glob may read beneath them, but
     write_file, edit_file, and run_command stay confined to the workspace.
+
+    A negative ``max_turns`` is rejected: only ``0`` carries the
+    "no cap" meaning, so a negative value must not silently run zero turns.
     """
+    if max_turns < 0:
+        raise ValueError(
+            f"max_turns must be >= 0 (0 means unlimited), got {max_turns}"
+        )
     session = EditSession(task=task, model=model)
     session_started = time.monotonic()
     set_workspace_root(workspace_root)

@@ -1,13 +1,14 @@
-"""Tests for the chat REPL's prompt history wiring.
+"""Tests for the chat REPL's prompt history wiring and edit-loop forwarding.
 
-These do NOT invoke the interactive prompt(); they verify the mechanism
-that underpins it: that the chat module wires a prompt_toolkit FileHistory
-into the ``bee>`` REPL, so that:
+These do NOT invoke the interactive prompt(); they verify:
 
-1. The SAME instance is shared across every prompt() in a session (in-session
+1. The chat module wires a prompt_toolkit FileHistory into the ``bee>`` REPL so
+   the SAME instance is shared across every prompt() in a session (in-session
    up/down recall — the whole point of passing ``history=`` to ``pt_prompt``).
-2. Entries survive on disk and are re-loadable by a fresh FileHistory
-   instance (cross-session recall).
+2. Entries survive on disk and are re-loadable by a fresh FileHistory instance
+   (cross-session recall).
+3. Every round forwards ``max_turns`` (default 0 = unlimited) to
+   ``run_edit_loop``.
 """
 
 from __future__ import annotations
@@ -48,6 +49,37 @@ def test_history_file_round_trips(tmp_path, monkeypatch):
     assert loaded[0] == "explain FileHistory"
     assert "add tests for it" in loaded
     assert "wire up prompt history" in loaded
+
+
+def test_chat_forwards_max_turns_to_edit_loop(tmp_path, monkeypatch):
+    """Every chat round forwards max_turns (default 0 = unlimited) to the editor."""
+    hist_path = tmp_path / ".worker-bee" / "prompt_history"
+    hist_path.parent.mkdir(parents=True)
+    monkeypatch.setattr(chat, "HISTORY_PATH", str(hist_path))
+
+    prompts = iter(["do something"])
+
+    def fake_pt_prompt(prompt, history=None):
+        try:
+            return next(prompts)
+        except StopIteration:
+            raise EOFError
+
+    forwarded: list[dict] = []
+
+    def fake_run_edit_loop(task, **kwargs):
+        forwarded.append(kwargs)
+
+    monkeypatch.setattr(chat, "pt_prompt", fake_pt_prompt)
+    monkeypatch.setattr(chat, "run_edit_loop", fake_run_edit_loop)
+
+    chat.run_chat()
+    assert forwarded and forwarded[0]["max_turns"] == 0
+
+    forwarded.clear()
+    prompts = iter(["do something"])
+    chat.run_chat(max_turns=3)
+    assert forwarded and forwarded[0]["max_turns"] == 3
 
 
 def test_shared_instance_is_single_per_chat_run(tmp_path, monkeypatch, capsys):

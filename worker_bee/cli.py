@@ -56,7 +56,7 @@ def _main(argv: list[str] | None = None) -> int:
     sub_verify.add_argument("--project-dir", default=None, help="Path to the source project (guessed from db path if omitted)")
     sub_verify.add_argument("--model", default="ollama:qwen3.8:27b", help="Model to use")
     sub_verify.add_argument("--limit", type=int, default=None, help="Max beliefs to verify")
-    sub_verify.add_argument("--max-turns", type=int, default=20, help="Max tool-use turns for agentic verification")
+    sub_verify.add_argument("--max-turns", type=int, default=20, help="Max tool-use turns for agentic verification (0 = unlimited, default: 20)")
     sub_verify.add_argument("--num-ctx", type=int, default=None, help="Context window size")
     sub_verify.add_argument("--dry-run", action="store_true", help="Print prompt without dispatching")
     sub_verify.add_argument("--verbose", "-v", action="store_true", help="Print prompt before dispatching")
