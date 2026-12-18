@@ -22,6 +22,21 @@ def test_verify_prompt_requires_raw_json_comment_field():
     assert "```" not in VERIFY_SYSTEM_PROMPT
 
 
+def test_verify_prompt_guides_paging_to_keep_context_small():
+    """The default read window is large; the prompt must ask for targeted reads."""
+    from worker_bee.tools import DEFAULT_MAX_READ_LINES
+
+    rendered = VERIFY_SYSTEM_PROMPT.format(
+        belief_id="b", belief_text="t", summary="s", initial_hints="",
+        max_read_lines=DEFAULT_MAX_READ_LINES,
+    )
+
+    assert str(DEFAULT_MAX_READ_LINES) in rendered
+    assert "offset" in rendered
+    assert "limit" in rendered
+    assert "grep" in rendered
+
+
 def test_parse_verify_response_valid():
     response = json.dumps({
         "verified": True,

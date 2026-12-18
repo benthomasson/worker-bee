@@ -32,6 +32,12 @@ logger = get_logger(__name__)
 # callers page past it with ``offset`` or override it with an explicit ``limit``.
 DEFAULT_MAX_READ_LINES = 2000
 
+# Backwards-compatible alias.  The constant used to be named ``MAX_READ_LINES``;
+# keep that name importable so external users of the module do not break.  It
+# now tracks the default cap, which is the only limit ``read_file`` applies on
+# its own.
+MAX_READ_LINES = DEFAULT_MAX_READ_LINES
+
 
 TOOLS = [
     {
@@ -55,6 +61,7 @@ TOOLS = [
                 },
                 "limit": {
                     "type": "integer",
+                    "minimum": 1,
                     "description": (
                         f"Maximum number of lines to read (default: "
                         f"{DEFAULT_MAX_READ_LINES}-line safety cap; must be a "
@@ -908,13 +915,17 @@ class NoteStore:
 
 
 class BeliefStore:
-    """Configuration for the layered belief databases.
+    """Handle on the layered belief databases.
 
-    Holds the local (brain) and hive database paths and answers path and
-    existence/conflict questions about them. It performs no reads or writes
-    itself: the local layer accepts writes, the hive layer is read-only, and
-    callers target one or the other using the paths exposed here. ID conflicts
-    between the layers are rejected at construction — no silent shadowing.
+    Holds the local (writable) brain path and the shared, read-only hive path,
+    and answers path and existence/conflict questions about them.  Reads union
+    both layers; writes go to the local layer only.  ID conflicts between the
+    layers are rejected at construction — no silent shadowing.
+
+    Construction is not side-effect free: ``_ensure_db`` creates the local
+    schema when the database is missing (via ``reasons.api.init_db``) or opens
+    and closes it to confirm it is usable (via ``reasons.storage.Storage``),
+    and ``_check_id_conflicts`` reads both layers when both are configured.
     """
 
     def __init__(self, local_path: str | None = None, hive_path: str | None = None):
