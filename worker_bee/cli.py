@@ -443,20 +443,27 @@ def _main(argv: list[str] | None = None) -> int:
 def _session_exit_status(session, dry_run: bool) -> int:
     """Map an edit session's outcome onto a process exit status.
 
-    A real session that stopped before the model finished (max turns, context
-    limit, provider error, or user abort) keeps ``completed`` False and must
-    surface as a non-zero status instead of masking the failure as success.
+    Exit codes:
+      0 — session completed and made edits
+      1 — session did not complete (max turns, context limit, error, abort)
+      2 — session completed but made no edits (nothing to fix)
+
     ``--dry-run`` only previews the work — ``fix --dry-run`` never enters the
     loop at all, so it cannot report completion — and therefore always
-    succeeds.
+    succeeds with exit 0.
     """
-    if dry_run or session is None or session.completed:
+    if dry_run or session is None:
         return 0
-    print(
-        f"Error: edit session did not complete after {session.turns_used} turn(s)",
-        file=sys.stderr,
-    )
-    return 1
+    if not session.completed:
+        print(
+            f"Error: edit session did not complete after {session.turns_used} turn(s)",
+            file=sys.stderr,
+        )
+        return 1
+    from .tools import get_edited_files
+    if not get_edited_files():
+        return 2
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
