@@ -190,6 +190,18 @@ Persistent notes (`.worker-bee/notes.jsonl`) survive across sessions. The bee re
 uv run pytest tests/ -v
 ```
 
+### Measurement harness
+
+`tests/measurement.py` provides warmup + repeated timing (`measure`),
+latency statistics (`TimingStats`, including a p95 percentile) and a named
+metric collector that can write a JSON report. `tests/test_benchmark.py` uses
+it to benchmark the tracer's regex extraction, the extractor's SQLite queries
+and token counting:
+
+```
+uv run pytest tests/test_benchmark.py -v
+```
+
 ## License
 
 MIT
