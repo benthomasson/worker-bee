@@ -11,8 +11,41 @@ from worker_bee.diagnostics import configure_logging, get_logger
 # a ``__main__`` logger.
 logger = get_logger("worker_bee.cli")
 
+#: Subcommands whose handlers actually consume ``args.verbose``.
+VERBOSE_COMMANDS = ("review", "verify", "fix", "edit", "prompt", "chat")
+
+#: Spellings of the global verbosity flag.
+_VERBOSE_FLAGS = ("--verbose", "-v")
+
+
+def _hoist_verbose_flag(argv: list[str]) -> list[str]:
+    """Move a trailing ``--verbose``/``-v`` in front of the subcommand.
+
+    ``--verbose`` is registered on the top-level parser, so argparse expects it
+    before the subcommand.  It used to be a per-subcommand option, which made
+    ``worker-bee fix db belief --verbose`` valid; hoisting keeps that spelling
+    working instead of failing with "unrecognized arguments".
+    """
+    if not any(flag in argv for flag in _VERBOSE_FLAGS):
+        return argv
+    remaining: list[str] = []
+    hoisted = 0
+    seen_terminator = False
+    for token in argv:
+        if token == "--":
+            seen_terminator = True
+        if not seen_terminator and token in _VERBOSE_FLAGS:
+            hoisted += 1
+            continue
+        remaining.append(token)
+    if not hoisted:
+        return argv
+    return ["--verbose"] + remaining
+
 
 def _main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    argv = _hoist_verbose_flag(argv)
     parser = argparse.ArgumentParser(
         prog="worker-bee",
         description="Belief-driven orchestrator for small-context worker bees",
@@ -30,6 +63,13 @@ def _main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="Write diagnostic log records to FILE instead of stderr",
     )
+    parser.add_argument(
+        "--verbose", "-v",
+        action="store_true",
+        help="Print full prompts, tool calls, and results "
+             f"(applies to {', '.join(VERBOSE_COMMANDS)}; "
+             "a global flag, so place it before the subcommand)",
+    )
 
     subparsers = parser.add_subparsers(dest="command")
 
@@ -42,7 +82,6 @@ def _main(argv: list[str] | None = None) -> int:
     sub_review.add_argument("--batch-size", type=int, default=5, help="Beliefs per LLM call (default: 5)")
     sub_review.add_argument("--limit", type=int, default=None, help="Max beliefs to review")
     sub_review.add_argument("--dry-run", action="store_true", help="Print prompts without dispatching")
-    sub_review.add_argument("--verbose", "-v", action="store_true", help="Print prompts before dispatching")
     sub_review.add_argument("--retract", action="store_true", help="Retract beliefs found to be inaccurate")
 
     sub_trace = subparsers.add_parser("trace", help="Trace a belief back to its source code references")
@@ -59,7 +98,6 @@ def _main(argv: list[str] | None = None) -> int:
     sub_verify.add_argument("--max-turns", type=int, default=20, help="Max tool-use turns for agentic verification (0 = unlimited, default: 20)")
     sub_verify.add_argument("--num-ctx", type=int, default=None, help="Context window size")
     sub_verify.add_argument("--dry-run", action="store_true", help="Print prompt without dispatching")
-    sub_verify.add_argument("--verbose", "-v", action="store_true", help="Print prompt before dispatching")
     sub_verify.add_argument("--retract", action="store_true",
                             help="Retract beliefs whose verification verdict is negative")
 
@@ -70,7 +108,6 @@ def _main(argv: list[str] | None = None) -> int:
     sub_fix.add_argument("--model", default="ollama:qwen3.8:27b", help="Model to use")
     sub_fix.add_argument("--max-turns", type=int, default=0, help="Max conversation turns (0 = unlimited, default: unlimited)")
     sub_fix.add_argument("--dry-run", action="store_true", help="Show the task prompt without running the edit loop")
-    sub_fix.add_argument("--verbose", "-v", action="store_true", help="Print full tool inputs and results")
     sub_fix.add_argument("--confirm", action="store_true", help="Require Y/N confirmation before each tool call")
     sub_fix.add_argument("--num-ctx", type=int, default=65536, help="Context window size in tokens (default: 65536)")
     sub_fix.add_argument("--brain", default=None, help="Path to local brain reasons.db (read/write, layered over --db as hive)")
@@ -90,7 +127,6 @@ def _main(argv: list[str] | None = None) -> int:
     sub_edit.add_argument("--model", default="ollama:qwen3.8:27b", help="Model to use")
     sub_edit.add_argument("--max-turns", type=int, default=0, help="Max conversation turns (0 = unlimited, default: unlimited)")
     sub_edit.add_argument("--dry-run", action="store_true", help="Show tool calls without executing them")
-    sub_edit.add_argument("--verbose", "-v", action="store_true", help="Print full tool inputs and results")
     sub_edit.add_argument("--confirm", action="store_true", help="Require Y/N confirmation before each tool call")
     sub_edit.add_argument("--num-ctx", type=int, default=65536, help="Context window size in tokens (default: 65536)")
     sub_edit.add_argument("--db", default=None, help="Path to reasons.db (enables belief query tools)")
@@ -113,7 +149,6 @@ def _main(argv: list[str] | None = None) -> int:
     sub_prompt.add_argument("--model", default="ollama:qwen3.8:27b", help="Model to use")
     sub_prompt.add_argument("--max-turns", type=int, default=0, help="Max conversation turns (0 = unlimited, default: unlimited)")
     sub_prompt.add_argument("--dry-run", action="store_true", help="Show tool calls without executing them")
-    sub_prompt.add_argument("--verbose", "-v", action="store_true", help="Print full tool inputs and results")
     sub_prompt.add_argument("--confirm", action="store_true", help="Require Y/N confirmation before each tool call")
     sub_prompt.add_argument("--num-ctx", type=int, default=65536, help="Context window size in tokens (default: 65536)")
     sub_prompt.add_argument("--entry-dir", default=".worker-bee/entries", help="Directory for the bee to write its summary entry (default: .worker-bee/entries/)")
@@ -133,7 +168,6 @@ def _main(argv: list[str] | None = None) -> int:
     sub_chat.add_argument("--model", default="ollama:qwen3.8:27b", help="Model to use")
     sub_chat.add_argument("--max-turns", type=int, default=0, help="Max turns per prompt (0 = unlimited, default: unlimited)")
     sub_chat.add_argument("--dry-run", action="store_true", help="Show tool calls without executing them")
-    sub_chat.add_argument("--verbose", "-v", action="store_true", help="Print full tool inputs and results")
     sub_chat.add_argument("--confirm", action="store_true", help="Require Y/N confirmation before each tool call")
     sub_chat.add_argument("--num-ctx", type=int, default=65536, help="Context window size in tokens (default: 65536)")
     sub_chat.add_argument("--truncate-chars", type=int, default=None, help="Truncate assistant output to N chars on stderr (default: no truncation)")
@@ -176,6 +210,13 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     logger.debug("command=%s", args.command)
+
+    if args.verbose and args.command not in VERBOSE_COMMANDS:
+        print(
+            f"Note: --verbose has no effect for '{args.command}' "
+            f"(it applies to {', '.join(VERBOSE_COMMANDS)})",
+            file=sys.stderr,
+        )
 
     if args.command == "extract":
         from worker_bee.extractor import extract
