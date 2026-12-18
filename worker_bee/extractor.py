@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from worker_bee.diagnostics import get_logger
-from worker_bee.schema import ReadSchema, read_schema
+from worker_bee.schema import read_schema
 
 logger = get_logger(__name__)
 
@@ -16,8 +16,14 @@ logger = get_logger(__name__)
 def extract(db_path: str | Path, *, types: list[str] | None = None) -> list[dict]:
     """Query reasons.db for actionable issues.
 
+    ``types`` restricts extraction to the named issue types; by default all of
+    ``gated``, ``contradiction``, ``stale``, and ``unreviewed`` are collected.
+
     Returns a list of issue dicts, each with: id, type, belief_id,
     belief_text, source_files, description.
+
+    Raises:
+        FileNotFoundError: when ``db_path`` does not exist.
     """
     db_path = Path(db_path)
     if not db_path.exists():
@@ -113,7 +119,11 @@ def filter_acceptance_gates(
 
 
 def _find_gated(db_path: str) -> list[dict]:
-    """Find nodes that are IN but have an OUT antecedent."""
+    """Find unverified nodes that are IN but have an OUT antecedent.
+
+    Only nodes whose ``verified_at`` is NULL or empty are considered, so a
+    gated node that has already been verified is not reported again.
+    """
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     schema = read_schema(conn)
@@ -190,7 +200,11 @@ def _find_gated(db_path: str) -> list[dict]:
 
 
 def _find_contradictions(db_path: str) -> list[dict]:
-    """Find nogoods where all member nodes are still IN."""
+    """Find nogoods where all member nodes are still IN.
+
+    Nogoods with fewer than two members are skipped: a single-member nogood
+    cannot express a contradiction.
+    """
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     schema = read_schema(conn)

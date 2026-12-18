@@ -11,6 +11,7 @@ from pathlib import Path
 
 from worker_bee.dispatcher import dispatch
 from worker_bee.diagnostics import get_logger
+from worker_bee.schema import read_schema
 
 logger = get_logger(__name__)
 
@@ -91,14 +92,24 @@ def review_unreviewed(
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
 
-    rows = conn.execute("""
-        SELECT id, text, source
-        FROM nodes
-        WHERE truth_value = 'IN'
-          AND created_at != ''
-          AND (reviewed_at IS NULL OR reviewed_at = '')
-          AND source != ''
-        ORDER BY id
+    schema = read_schema(conn)
+    fields = schema.select(
+        ("nodes", "id"), ("nodes", "text"), ("nodes", "source"),
+    )
+    table = schema.table_ref("nodes")
+    created_at = schema.column_ref("nodes", "created_at")
+    reviewed_at = schema.column_ref("nodes", "reviewed_at")
+    truth_value = schema.column_ref("nodes", "truth_value")
+    source = schema.column_ref("nodes", "source")
+    id_column = schema.column_ref("nodes", "id")
+    rows = conn.execute(f"""
+        SELECT {fields}
+        FROM {table}
+        WHERE {truth_value} = 'IN'
+          AND {created_at} != ''
+          AND ({reviewed_at} IS NULL OR {reviewed_at} = '')
+          AND {source} != ''
+        ORDER BY {id_column}
     """).fetchall()
 
     if limit is not None:

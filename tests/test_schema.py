@@ -11,106 +11,13 @@ import sqlite3
 
 import pytest
 
+from tests.schema_fixtures import (
+    CANONICAL_SCHEMA,
+    RENAMED_SCHEMA,
+    make_db as _make_db,
+    seed as _seed,
+)
 from worker_bee.schema import ReadSchema, SchemaError, read_schema
-
-
-CANONICAL_SCHEMA = """
-    CREATE TABLE nodes (
-        id TEXT PRIMARY KEY,
-        text TEXT NOT NULL,
-        truth_value TEXT NOT NULL DEFAULT 'IN',
-        source TEXT DEFAULT '',
-        source_hash TEXT DEFAULT '',
-        created_at TEXT DEFAULT '',
-        reviewed_at TEXT DEFAULT '',
-        verified_at TEXT DEFAULT ''
-    );
-    CREATE TABLE justifications (
-        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
-        node_id TEXT NOT NULL REFERENCES nodes(id),
-        type TEXT NOT NULL,
-        antecedents_json TEXT NOT NULL DEFAULT '[]'
-    );
-    CREATE TABLE nogoods (
-        id TEXT PRIMARY KEY,
-        nodes_json TEXT NOT NULL DEFAULT '[]'
-    );
-"""
-
-# Same logical content, different physical identifiers: `node` (not `nodes`),
-# `belief_id` (not `id`), `truth` (not `truth_value`), `antecedents` /
-# `node_list` (not the *_json spellings).
-RENAMED_SCHEMA = """
-    CREATE TABLE node (
-        belief_id TEXT PRIMARY KEY,
-        text TEXT NOT NULL,
-        truth TEXT NOT NULL DEFAULT 'IN',
-        source TEXT DEFAULT '',
-        source_hash TEXT DEFAULT '',
-        created_at TEXT DEFAULT '',
-        reviewed_at TEXT DEFAULT '',
-        verified_at TEXT DEFAULT ''
-    );
-    CREATE TABLE justification (
-        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
-        node_id TEXT NOT NULL REFERENCES node(belief_id),
-        type TEXT NOT NULL,
-        antecedents TEXT NOT NULL DEFAULT '[]'
-    );
-    CREATE TABLE nogood (
-        id TEXT PRIMARY KEY,
-        node_list TEXT NOT NULL DEFAULT '[]'
-    );
-"""
-
-
-def _make_db(path, schema):
-    conn = sqlite3.connect(str(path))
-    conn.executescript(schema)
-    conn.commit()
-    return conn
-
-
-def _seed(conn, *, schema="canonical"):
-    if schema == "canonical":
-        conn.execute(
-            "INSERT INTO nodes (id, text, truth_value, source, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            ("kept", "Kept node", "IN", "s.md", "2026-01-01T00:00:00"),
-        )
-        conn.execute(
-            "INSERT INTO nodes (id, text, truth_value, source, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            ("dropped", "Dropped node", "OUT", "s.md", "2026-01-01T00:00:00"),
-        )
-        conn.execute(
-            "INSERT INTO justifications (node_id, type, antecedents_json) VALUES (?, ?, ?)",
-            ("kept", "SL", json.dumps(["dropped"])),
-        )
-        conn.execute(
-            "INSERT INTO nogoods (id, nodes_json) VALUES (?, ?)",
-            ("ng", json.dumps(["kept", "dropped"])),
-        )
-    else:
-        conn.execute(
-            "INSERT INTO node (belief_id, text, truth, source, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            ("kept", "Kept node", "IN", "s.md", "2026-01-01T00:00:00"),
-        )
-        conn.execute(
-            "INSERT INTO node (belief_id, text, truth, source, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            ("dropped", "Dropped node", "OUT", "s.md", "2026-01-01T00:00:00"),
-        )
-        conn.execute(
-            "INSERT INTO justification (node_id, type, antecedents) VALUES (?, ?, ?)",
-            ("kept", "SL", json.dumps(["dropped"])),
-        )
-        conn.execute(
-            "INSERT INTO nogood (id, node_list) VALUES (?, ?)",
-            ("ng", json.dumps(["kept", "dropped"])),
-        )
-    conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -200,6 +107,35 @@ def test_read_schema_is_a_snapshot_dataclass():
     schema = ReadSchema(tables={"nodes": "nodes"}, columns={"nodes": {"id": "id"}})
     assert schema.table("nodes") == "nodes"
     assert schema.column("nodes", "id") == "id"
+
+
+def test_nodes_json_does_not_resolve_to_bare_nodes_column(tmp_path):
+    """A `nodes` column is not accepted as the nogoods member list.
+
+    Accepting it would silently match an unrelated physical `nodes` column
+    instead of the logical member list.
+    """
+    conn = _make_db(
+        tmp_path / "reasons.db",
+        """
+        CREATE TABLE nodes (
+            id TEXT PRIMARY KEY,
+            text TEXT NOT NULL,
+            truth_value TEXT NOT NULL DEFAULT 'IN'
+        );
+        CREATE TABLE nogoods (
+            id TEXT PRIMARY KEY,
+            nodes TEXT NOT NULL DEFAULT '[]'
+        );
+        """,
+    )
+    schema = read_schema(conn)
+
+    with pytest.raises(SchemaError) as excinfo:
+        schema.column("nogoods", "nodes_json")
+
+    assert "nogoods.nodes_json" in str(excinfo.value)
+    conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -306,3 +242,89 @@ def test_extract_reports_missing_schema_identifier(tmp_path):
     message = str(excinfo.value)
     assert "belief store schema has no" in message
     assert "available" in message
+
+
+def test_extract_reports_missing_column_identifier(tmp_path):
+    """A missing column (not just a missing table) is also diagnosed."""
+    from worker_bee.extractor import extract
+
+    db = tmp_path / "reasons.db"
+    conn = _make_db(
+        db,
+        """
+        CREATE TABLE nodes (
+            id TEXT PRIMARY KEY,
+            text TEXT NOT NULL,
+            truth_value TEXT NOT NULL DEFAULT 'IN',
+            source TEXT DEFAULT '',
+            created_at TEXT DEFAULT ''
+        );
+        CREATE TABLE justifications (
+            rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+            node_id TEXT NOT NULL REFERENCES nodes(id),
+            type TEXT NOT NULL,
+            antecedents_json TEXT NOT NULL DEFAULT '[]'
+        );
+        """,
+    )
+    conn.close()
+
+    # `nogoods` is absent entirely; drop it from the requested types so the
+    # missing *column* (nodes.verified_at) is what the read path trips on.
+    with pytest.raises(SchemaError) as excinfo:
+        extract(db, types=["gated"])
+    message = str(excinfo.value)
+    assert "nodes.verified_at" in message
+    assert "available columns" in message
+
+
+def test_review_unreviewed_follows_renamed_schema(tmp_path, capsys):
+    from worker_bee.reviewer import review_unreviewed
+
+    db = tmp_path / "reasons.db"
+    conn = _make_db(db, RENAMED_SCHEMA)
+    _seed(conn, schema="renamed")
+    conn.close()
+
+    # dry_run prints the batch instead of dispatching, so this exercises the
+    # schema-resolved read path without an LLM call.
+    assert review_unreviewed(db, dry_run=True) == []
+    assert "kept" in capsys.readouterr().out
+
+
+def test_fixer_verify_result_follows_renamed_schema(tmp_path):
+    from worker_bee.fixer import _get_verify_result
+
+    db = tmp_path / "reasons.db"
+    conn = _make_db(db, RENAMED_SCHEMA)
+    _seed(conn, schema="renamed")
+    conn.execute(
+        "UPDATE node SET metadata = ? WHERE belief_id = ?",
+        (json.dumps({"verify_result": {"verified": True}}), "kept"),
+    )
+    conn.commit()
+    conn.close()
+
+    assert _get_verify_result(str(db), "kept") == {"verified": True}
+    assert _get_verify_result(str(db), "missing") == {}
+
+
+def test_belief_store_reads_follow_renamed_schema(tmp_path):
+    from worker_bee.tools import BeliefStore
+
+    db = tmp_path / "reasons.db"
+    conn = _make_db(db, RENAMED_SCHEMA)
+    _seed(conn, schema="renamed")
+    conn.close()
+
+    # Construct without paths so the store does not initialize the canonical
+    # reasons schema over the renamed one under test.
+    store = BeliefStore()
+    store.local_path = str(db)
+    store.hive_path = None
+
+    assert store._get_ids(str(db)) == {"kept", "dropped"}
+    assert store.id_exists_in_local("kept") is True
+    assert store.id_exists_in_local("missing") is False
+    assert store.id_exists_in_hive("kept") is False
+

@@ -1,7 +1,8 @@
 """Resolve belief-store SQL identifiers from the live database schema.
 
-The read paths in :mod:`worker_bee.extractor`, :mod:`worker_bee.tracer`, and
-:mod:`worker_bee.verifier` used to embed fixed table and column names in their
+The read paths in :mod:`worker_bee.extractor`, :mod:`worker_bee.tracer`,
+:mod:`worker_bee.verifier`, :mod:`worker_bee.reviewer`, :mod:`worker_bee.fixer`,
+and :mod:`worker_bee.tools` used to embed fixed table and column names in their
 SQL.  Any schema change (a renamed table, an aliased column) then surfaced only
 as an opaque ``sqlite3.OperationalError`` raised from deep inside a query, and a
 genuinely absent identifier was indistinguishable from a typo.
@@ -45,7 +46,10 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "truth_value": ("truth_value", "truth"),
     "node_id": ("node_id",),
     "antecedents_json": ("antecedents_json", "antecedents"),
-    "nodes_json": ("nodes_json", "node_list", "nodes"),
+    # Deliberately no bare "nodes" spelling: in a nogoods table that would be
+    # ambiguous with the unrelated nodes table/column vocabulary.
+    "nodes_json": ("nodes_json", "node_list"),
+    "metadata_json": ("metadata_json", "metadata"),
 }
 
 

@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 
+from tests.schema_fixtures import CANONICAL_SCHEMA
 from worker_bee.extractor import extract, filter_acceptance_gates
 
 
@@ -13,42 +14,7 @@ def reasons_db(tmp_path):
     """Create a minimal reasons.db with the real schema."""
     db_path = tmp_path / "reasons.db"
     conn = sqlite3.connect(str(db_path))
-    conn.executescript("""
-        CREATE TABLE nodes (
-            id TEXT PRIMARY KEY,
-            text TEXT NOT NULL,
-            truth_value TEXT NOT NULL DEFAULT 'IN',
-            supporting_justification INTEGER DEFAULT NULL,
-            source TEXT DEFAULT '',
-            source_url TEXT DEFAULT '',
-            source_hash TEXT DEFAULT '',
-            text_hash TEXT DEFAULT '',
-            date TEXT DEFAULT '',
-            metadata_json TEXT DEFAULT '{}',
-            created_at TEXT DEFAULT '',
-            updated_at TEXT DEFAULT '',
-            reviewed_at TEXT DEFAULT '',
-            verified_at TEXT DEFAULT '',
-            retracted_at TEXT DEFAULT ''
-        );
-
-        CREATE TABLE justifications (
-            rowid INTEGER PRIMARY KEY AUTOINCREMENT,
-            node_id TEXT NOT NULL REFERENCES nodes(id),
-            type TEXT NOT NULL,
-            antecedents_json TEXT NOT NULL DEFAULT '[]',
-            outlist_json TEXT NOT NULL DEFAULT '[]',
-            label TEXT DEFAULT '',
-            content_hash TEXT DEFAULT ''
-        );
-
-        CREATE TABLE nogoods (
-            id TEXT PRIMARY KEY,
-            nodes_json TEXT NOT NULL DEFAULT '[]',
-            discovered TEXT DEFAULT '',
-            resolution TEXT DEFAULT ''
-        );
-    """)
+    conn.executescript(CANONICAL_SCHEMA)
     conn.close()
     return db_path
 

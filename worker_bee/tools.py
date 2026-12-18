@@ -733,10 +733,20 @@ class BeliefStore:
     @staticmethod
     def _get_ids(db_path: str) -> set[str]:
         import sqlite3
+
+        from worker_bee.schema import SchemaError, read_schema
+
         conn = sqlite3.connect(db_path)
         try:
-            return {r[0] for r in conn.execute("SELECT id FROM nodes").fetchall()}
-        except sqlite3.OperationalError:
+            schema = read_schema(conn)
+            id_column = schema.column_ref("nodes", "id")
+            return {
+                r[0]
+                for r in conn.execute(
+                    f"SELECT {id_column} FROM {schema.table_ref('nodes')}"
+                ).fetchall()
+            }
+        except (sqlite3.OperationalError, SchemaError):
             return set()
         finally:
             conn.close()
@@ -772,23 +782,35 @@ class BeliefStore:
     def has_any(self) -> bool:
         return bool(self.local_path or self.hive_path)
 
+    @staticmethod
+    def _node_exists(db_path: str, belief_id: str) -> bool:
+        """Return whether ``belief_id`` exists in ``db_path``'s nodes table."""
+        import sqlite3
+
+        from worker_bee.schema import read_schema
+
+        conn = sqlite3.connect(db_path)
+        try:
+            schema = read_schema(conn)
+            id_column = schema.column_ref("nodes", "id")
+            row = conn.execute(
+                f"SELECT 1 FROM {schema.table_ref('nodes')} "
+                f"WHERE {id_column} = ?",
+                (belief_id,),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
     def id_exists_in_hive(self, belief_id: str) -> bool:
         if not self.hive_path:
             return False
-        import sqlite3
-        conn = sqlite3.connect(self.hive_path)
-        row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
-        conn.close()
-        return row is not None
+        return self._node_exists(self.hive_path, belief_id)
 
     def id_exists_in_local(self, belief_id: str) -> bool:
         if not self.local_path:
             return False
-        import sqlite3
-        conn = sqlite3.connect(self.local_path)
-        row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
-        conn.close()
-        return row is not None
+        return self._node_exists(self.local_path, belief_id)
 
 
 _belief_store = BeliefStore()
