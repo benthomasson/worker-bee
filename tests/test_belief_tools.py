@@ -1,9 +1,12 @@
-"""Tests for the retract_belief and supersede_belief tools.
+"""Tests for the belief tools.
 
-These tools are the LLM-facing complement to ``bee review --retract``: they
-let the worker bee retract an outdated belief or replace it with a corrected
-version, both through the ftl-reasons (``reasons``) API against the local
-(writable) belief database.
+Covers ``retract_belief`` / ``supersede_belief`` — the LLM-facing complement to
+``bee review --retract``: they let the worker bee retract an outdated belief or
+replace it with a corrected version, both through the ftl-reasons (``reasons``)
+API against the local (writable) belief database.
+
+Also covers the ``search_beliefs`` schema and its ``format`` option
+(``full`` vs ``names-only``), including the MCP routing path.
 """
 
 import pytest
@@ -261,3 +264,47 @@ def test_search_beliefs_names_only_no_matches(store):
 def test_search_beliefs_unknown_format_falls_back_to_full(store):
     out = execute_tool("search_beliefs", {"query": "notes", "format": "bogus"})
     assert "notes-are-persisted: Notes persist across sessions." in out
+
+
+# ---------------------------------------------------------------------------
+# search_beliefs over MCP
+# ---------------------------------------------------------------------------
+
+def test_search_beliefs_forwards_format_to_mcp(monkeypatch):
+    calls = []
+
+    class FakeMCP:
+        def search(self, query, limit=20, format="full"):
+            calls.append((query, limit, format))
+            return "[IN] notes-are-persisted"
+
+    monkeypatch.setattr("worker_bee.mcp_beliefs.get_mcp_store", lambda: FakeMCP())
+
+    out = execute_tool("search_beliefs", {"query": "notes", "format": "names-only"})
+    assert out == "[IN] notes-are-persisted"
+    assert calls == [("notes", 20, "names-only")]
+
+    # Omitting ``format`` keeps the default.
+    execute_tool("search_beliefs", {"query": "notes"})
+    assert calls[-1] == ("notes", 20, "full")
+
+
+def test_mcp_store_search_sends_format_only_when_not_full(monkeypatch):
+    from worker_bee.mcp_beliefs import McpBeliefStore
+
+    # Skip __init__ so no HTTP client (or httpx) is required.
+    store = object.__new__(McpBeliefStore)
+    store.domain_id = None
+    sent = []
+    monkeypatch.setattr(
+        store, "_call", lambda name, args: sent.append((name, args)) or "ok"
+    )
+
+    store.search("notes", 20, "names-only")
+    store.search("notes", 20)
+    store.search("notes", 20, "full")
+
+    assert sent[0] == ("search", {"query": "notes", "format": "names-only"})
+    # The default format is not sent on the wire.
+    assert sent[1] == ("search", {"query": "notes"})
+    assert sent[2] == ("search", {"query": "notes"})

@@ -713,10 +713,12 @@ class NoteStore:
 
 
 class BeliefStore:
-    """Layered belief store: local brain (read/write) over hive (read-only).
+    """Layered belief configuration and ID bookkeeping.
 
-    Reads union both layers. Writes go to local only. ID conflicts
-    between layers are errors — no silent shadowing.
+    Holds the local brain and hive database paths. Read/write operations live
+    in the belief tool helpers (``_search_beliefs``, ``_show_belief``, …),
+    which union both layers for reads and write to the local layer only. ID
+    conflicts between layers are errors — no silent shadowing.
     """
 
     def __init__(self, local_path: str | None = None, hive_path: str | None = None):
@@ -1064,7 +1066,11 @@ def _execute_mcp_belief_tool(mcp, name: str, tool_input: dict) -> str:
         if name == "show_belief":
             return mcp.show(tool_input["id"])
         elif name == "search_beliefs":
-            return mcp.search(tool_input["query"], tool_input.get("limit", 20))
+            return mcp.search(
+                tool_input["query"],
+                tool_input.get("limit", 20),
+                tool_input.get("format", "full"),
+            )
         elif name == "list_blockers":
             return mcp.list_beliefs(truth_value="IN")
         elif name == "add_belief":
