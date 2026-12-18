@@ -559,10 +559,31 @@ MAX_PERSISTENT_NOTES = 100  # cap the persisted note history; oldest are rotated
 # instead of silently misinterpreting them.
 NOTE_SCHEMA_VERSION = 1
 
+# Timestamp shape for a notes record.  A JSON Schema `format: date-time`
+# annotation is not enforced by every implementation, so the shape is pinned
+# with an explicit pattern that both `NOTE_RECORD_SCHEMA` and
+# `_parse_note_timestamp` use.  The pattern is anchored (and deliberately
+# avoids Python-only syntax such as `\Z`) so it means the same thing to the
+# `jsonschema` validator and to `re`.  An empty string stays legal because
+# legacy records were written without a `ts`.
+#
+# The guarantee is one-way, and that is the intended contract: every record
+# `validate_note_record` returns is also valid per this schema.  The schema
+# itself only pins the *shape*, so a right-shaped but impossible value such as
+# `2026-99-99T99:99:99` passes the pattern and is still rejected by the
+# calendar parse in `_parse_note_timestamp`.
+_NOTE_TS_PATTERN = (
+    r"^$|^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"
+    r"(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
+
 # Declarative schema for a single `.worker-bee/notes.jsonl` record.  This is
 # the authoritative description of the persisted format: one JSON object per
 # line holding the note text, the identity/name it is addressed by, and the
-# timestamp of its last write.
+# timestamp of its last write.  `validate_note_record` implements the same
+# rules and is what actually runs; it additionally repairs (rather than
+# rejects) a merely non-canonical `name`, so every record it returns is also a
+# valid record per this schema.
 NOTE_RECORD_SCHEMA: dict = {
     "type": "object",
     "required": ["note"],
@@ -578,16 +599,12 @@ NOTE_RECORD_SCHEMA: dict = {
         "name": {"type": "string", "minLength": 1,
                  "pattern": r"^[A-Za-z0-9._-]+$"},
         "note": {"type": "string", "minLength": 1},
-        # A `format: date-time` annotation is not enforced by every JSON Schema
-        # implementation, so the shape is pinned with an explicit pattern that
-        # also permits an absent timestamp (legacy records have none);
-        # `_parse_note_timestamp` performs the authoritative parse.
-        "ts": {"type": "string",
-               "pattern": r"^$|^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"},
+        "ts": {"type": "string", "pattern": _NOTE_TS_PATTERN},
     },
 }
 
 _NOTE_NAME_RE = re.compile(NOTE_RECORD_SCHEMA["properties"]["name"]["pattern"])
+_NOTE_TS_RE = re.compile(NOTE_RECORD_SCHEMA["properties"]["ts"]["pattern"])
 
 
 class NoteSchemaError(ValueError):
@@ -620,12 +637,20 @@ def _coerce_note_name(name) -> str:
 
 
 def _parse_note_timestamp(value: str) -> datetime | None:
-    """Parse an ISO-8601 note timestamp, or return None if it is invalid."""
-    if not isinstance(value, str):
+    """Parse an ISO-8601 note timestamp, or return None if it is invalid.
+
+    The shape is gated by the same pattern the declarative schema uses, so
+    every timestamp this accepts is also schema-valid; ``fullmatch`` (rather
+    than ``match``) keeps a trailing newline out, which the schema's ``$``
+    would tolerate.  The pattern only pins the shape, so the calendar parse
+    below still has to reject impossible dates such as
+    ``2026-99-99T99:99:99``.  No trimming is done: accepting a padded value
+    here would break the one-way guarantee, because the schema validates the
+    string that gets written back out.
+    """
+    if not isinstance(value, str) or not _NOTE_TS_RE.fullmatch(value):
         return None
-    candidate = value.strip()
-    if candidate.endswith("Z"):
-        candidate = candidate[:-1] + "+00:00"
+    candidate = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
         return datetime.fromisoformat(candidate)
     except ValueError:
@@ -645,6 +670,12 @@ def validate_note_record(record, *, line_no: int | None = None) -> dict:
     kebab-case name (derived from the existing name when possible, otherwise
     from the note text), and a missing ``schema_version`` defaults to
     ``NOTE_SCHEMA_VERSION``.  Unknown extra fields are preserved.
+
+    The returned record is always valid per ``NOTE_RECORD_SCHEMA``, so the
+    store can never write a line the declared schema would reject.  The
+    schema is not a *sufficient* condition though: it only pins the shape of
+    ``ts``, so this validator is the stricter of the two (it also rejects
+    right-shaped but impossible timestamps).
 
     Returns the normalized record.  Raises ``NoteSchemaError`` when the record
     cannot be interpreted, so callers never silently accept a corrupt note.
@@ -704,8 +735,10 @@ class NoteStore:
 
     Notes are addressed by their ``name`` — a short kebab-case slug chosen
     by the caller (e.g. ``plan-for-refactoring``, ``open-questions``).
-    Names are unique within the store; adding a note whose name already
-    exists raises ``ValueError``.
+    ``add`` refuses a name that already exists, so names chosen through the
+    public API are unique.  Loading a file that already contains duplicates
+    keeps those records distinct by suffixing later ones (``dup-2``), so a
+    name is not guaranteed to be a unique address for a loaded file.
     """
 
     def __init__(self, path: str | None = DEFAULT_NOTES_PATH,
@@ -786,8 +819,13 @@ class NoteStore:
     def add(self, note: str, name: str | None = None) -> str:
         """Append a note. Returns its name.
 
-        Raises on persistence failure: the in-memory state is rolled back so
-        it never diverges from what is actually on disk.
+        Raises ``ValueError`` when the note text is empty or when ``name``
+        normalizes onto a name that is already taken, and ``NoteSchemaError``
+        when the resulting record would not satisfy ``NOTE_RECORD_SCHEMA``.
+        When the store exceeds ``max_notes`` the oldest notes are evicted.
+
+        Raises on persistence failure too: the in-memory state is rolled back
+        so it never diverges from what is actually on disk.
         """
         if not note or not note.strip():
             raise ValueError("note text is empty")

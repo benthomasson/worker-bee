@@ -166,7 +166,7 @@ The task prompt is placed in the system message so Ollama preserves it when evic
 
 Memory tools (`list_memory`, `retrieve_memory`, `write_note`) let the model page through evicted tool call results and keep scratch notes that survive context eviction.
 
-Persistent notes (`.worker-bee/notes.jsonl`) survive across sessions. The bee reads them at the start of each task via `list_notes` and records findings as it works. Each line is one note record validated against `NOTE_RECORD_SCHEMA` in `worker_bee/tools.py` (`schema_version`, `ts`, `name`, `note`); malformed lines are skipped with a warning instead of being loaded as notes.
+Persistent notes (`.worker-bee/notes.jsonl`) survive across sessions. The bee reads them at the start of each task via `list_notes` and records findings as it works. Each line is one note record whose shape is described by `NOTE_RECORD_SCHEMA` in `worker_bee/tools.py` (`schema_version`, `ts`, `name`, `note`; unknown extra fields are preserved) and enforced by `validate_note_record`. Lines that are not parseable JSON, are not JSON objects with a usable `note`, or carry an unsupported `schema_version` are skipped with a warning rather than loaded as notes. A `name` that is merely non-canonical (e.g. `Plan 1`) is repaired to an addressable slug (`Plan-1`) instead of being dropped, since the name is the note's identity. Every record is validated again before the file is atomically rewritten, so a note the store cannot represent is never persisted.
 
 ## Requirements
 
