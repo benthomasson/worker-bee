@@ -66,4 +66,5 @@ def _isolate_langfuse(monkeypatch):
     monkeypatch.setattr(llm, "_langfuse_checked", False)
     monkeypatch.setattr(llm, "_langfuse_client", None)
     monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client_warned", False)
     yield

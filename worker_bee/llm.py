@@ -1,16 +1,18 @@
 """Shared LLM invocation via CLI subprocesses, HTTP, and SDK providers.
 
 Supports named models (claude, gemini), Claude submodels via
-'claude:<model>' syntax, ollama models via 'ollama:<model>',
-OpenAI models via 'openai:<model>' (the OpenAI Responses API), and
-API-based providers via 'api:<model>' and 'vertex:<model>'.
+'claude:<model>' syntax, Gemini submodels via 'gemini:<model>' syntax,
+ollama models via 'ollama:<model>', OpenAI models via 'openai:<model>'
+(the OpenAI Responses API), and API-based providers via 'api:<model>'
+and 'vertex:<model>'.
 
 CLI-based models pipe prompts to stdin and read responses from stdout.
 API-based models ('api:'/'vertex:') use LangChain adapters with optional
 Langfuse tracing through a LangChain callback handler.  The CLI,
 'ollama:', and 'openai:' routes never pass through a LangChain Runnable
-and cannot consume that callback handler, so their calls are reported to
-Langfuse through the Langfuse SDK instead.
+and cannot consume that callback handler, so one-shot invoke_model() calls
+on those routes are reported to Langfuse through the Langfuse SDK instead.
+The tool-use chat paths (create_provider(...).send()) are not traced.
 
 Multi-turn tool-use conversations use create_provider(), which returns a
 provider with a send() method returning a ChatResponse: _AnthropicProvider
@@ -18,8 +20,10 @@ wraps the raw Anthropic SDK (direct API or Vertex AI), _OpenAIProvider
 wraps the OpenAI Responses API, and _OllamaProvider talks to the Ollama
 HTTP API. Each provider is optional and is only imported when selected.
 
-Cost tracking: CLI models use --output-format json to capture token
-counts and costs. Use get_cost_summary() to retrieve accumulated stats.
+Cost tracking: CLI models request JSON output (--output-format json for
+Claude, -o json for Gemini) to capture token counts and costs; the API,
+Ollama, and OpenAI routes record token usage from their provider
+responses. Use get_cost_summary() to retrieve accumulated stats.
 """
 
 import importlib
@@ -198,6 +202,7 @@ _langfuse_lock = threading.Lock()
 
 _langfuse_client = None
 _langfuse_client_checked = False
+_langfuse_client_warned = False
 _langfuse_client_lock = threading.Lock()
 
 _cost_lock = threading.Lock()
@@ -417,19 +422,35 @@ def _get_langfuse_client():
     independent of the callback handler: ``langfuse.langchain`` requires
     LangChain, but a CLI-only install can still provide the ``langfuse`` SDK
     and therefore SDK tracing.
+
+    A missing ``langfuse`` package is cached as disabled so the import is
+    attempted once.  A transient import/construction failure is *not*
+    cached: only a successfully obtained client (or a definitively disabled
+    gate) sets ``_langfuse_client_checked``, so a transient startup failure
+    can recover on a later call instead of disabling tracing for the process
+    lifetime.
     """
-    global _langfuse_client, _langfuse_client_checked
+    global _langfuse_client, _langfuse_client_checked, _langfuse_client_warned
     if _langfuse_client_checked:
         return _langfuse_client
     with _langfuse_client_lock:
         if _langfuse_client_checked:
             return _langfuse_client
-        _langfuse_client_checked = True
         if not os.environ.get("LANGFUSE_PUBLIC_KEY"):
             logger.debug("Langfuse SDK tracing disabled (no public key)")
+            _langfuse_client = None
+            _langfuse_client_checked = True
             return None
         try:
             import langfuse as _langfuse_mod
+        except ImportError:
+            logger.warning(
+                "langfuse SDK not installed; CLI/Ollama/OpenAI tracing disabled"
+            )
+            _langfuse_client = None
+            _langfuse_client_checked = True
+            return None
+        try:
             # Prefer the SDK's shared client (v3+) so SDK tracing does not
             # create a second client/flush handle alongside the callback
             # handler; fall back to constructing one (v2, or a v3 SDK whose
@@ -443,10 +464,25 @@ def _get_langfuse_client():
                     client = None
             if client is None:
                 client = _langfuse_mod.Langfuse()
-            _langfuse_client = client
         except Exception:
-            logger.warning("Langfuse client unavailable for CLI tracing", exc_info=True)
+            # Transient (e.g. credential/network) failures must stay
+            # retryable, so leave _langfuse_client_checked False here.  Warn
+            # once rather than on every retry so a persistent outage cannot
+            # flood the logs.
+            if not _langfuse_client_warned:
+                logger.warning(
+                    "Langfuse client unavailable for CLI tracing", exc_info=True
+                )
+                _langfuse_client_warned = True
+            else:
+                logger.debug(
+                    "Langfuse client still unavailable for CLI tracing",
+                    exc_info=True,
+                )
             _langfuse_client = None
+            return None
+        _langfuse_client = client
+        _langfuse_client_checked = True
         return _langfuse_client
 
 
@@ -624,8 +660,10 @@ def get_last_usage() -> dict[str, int]:
 def invoke_model(prompt: str, model: str = "claude", timeout: int = 300) -> str:
     """Invoke an LLM via CLI subprocess or API. Returns response text.
 
-    For CLI models, uses --output-format json to capture token/cost data.
-    Accumulated stats available via get_cost_summary().
+    For CLI models, requests JSON output to capture token/cost data
+    ('claude'/'claude:<model>' use --output-format json, 'gemini' and
+    'gemini:<model>' use -o json).  Accumulated stats available via
+    get_cost_summary().
 
     Raises FileNotFoundError if the model binary is not in PATH (CLI models).
     Raises ImportError if API dependencies are not installed (API models).
