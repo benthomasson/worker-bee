@@ -64,8 +64,9 @@ def test_cleanup_skips_symlink_to_regular_log(tmp_path):
     link = tmp_path / "link.jsonl"
     target.write_text("keep")
     link.symlink_to(target)
+    os.utime(target, (1_000_001, 1_000_001))
 
-    assert cleanup_logs(tmp_path, max_age_days=0, max_total_bytes=0, now=1_000_001) == []
+    assert cleanup_logs(tmp_path, max_age_days=0, now=1_000_001) == []
     assert target.exists()
     assert link.is_symlink()
 

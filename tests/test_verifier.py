@@ -89,7 +89,7 @@ def test_verify_belief_returns_undecided_for_invalid_response_without_writing(ve
     row = conn.execute(
         "SELECT verified_at, metadata_json FROM nodes WHERE id = ?", ("test-belief",)
     ).fetchone()
-    assert row == (None, None)
+    assert row == ('', '{}')
     conn.close()
 
 

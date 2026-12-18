@@ -44,6 +44,9 @@ def test_openai_simple_invocation_normalizes_timeout(monkeypatch):
     class FakeClient:
         responses = FakeResponses()
 
+    if llm._openai_mod is None:
+        from types import ModuleType
+        monkeypatch.setattr(llm, "_openai_mod", ModuleType("openai"))
     monkeypatch.setattr(llm, "_HAS_OPENAI", True)
     monkeypatch.setattr(llm._openai_mod, "OpenAI", lambda: FakeClient())
 
@@ -89,6 +92,9 @@ def test_openai_malformed_response_records_failed_call(monkeypatch):
         def create(self, **kwargs):
             return SimpleNamespace(output=None)
 
+    if llm._openai_mod is None:
+        from types import ModuleType
+        monkeypatch.setattr(llm, "_openai_mod", ModuleType("openai"))
     monkeypatch.setattr(llm, "_HAS_OPENAI", True)
     monkeypatch.setattr(llm._openai_mod, "OpenAI", lambda: SimpleNamespace(responses=FakeResponses()))
     llm.reset_cost_tracker()

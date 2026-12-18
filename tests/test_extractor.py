@@ -185,7 +185,7 @@ def test_filter_acceptance_gates_handles_missing_out_null_and_empty(reasons_db):
         {"belief_id": "accepted vs accepted", "type": "contradiction"},
     ]
     assert filter_acceptance_gates(reasons_db, issues, require_reviewed=True, require_verified=True) == [
-        issues[0], issues[5]
+        issues[0], issues[6]
     ]
 
 

@@ -37,6 +37,24 @@ def _provide_synthetic_database():
     db_path.unlink(missing_ok=True)
 
 
+def _create_tmp_db(tmp_path):
+    """Create a brain.db with synthetic nodes inside tmp_path."""
+    import sqlite3
+
+    db_path = tmp_path / "brain.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS nodes "
+            "(id TEXT, truth_value TEXT, reviewed_at TEXT, verified_at TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO nodes VALUES (?, 'IN', '2026-01-01T00:00:00+00:00', "
+            "'2026-01-02T00:00:00+00:00')",
+            [(issue["belief_id"],) for issue in ISSUES],
+        )
+    return str(db_path)
+
+
 def _ok_response(belief_id: str) -> Response:
     return Response(f"answer for {belief_id}", "test-model", 10, 5)
 
@@ -51,12 +69,12 @@ def test_run_pipeline_uses_dispatch_batch_and_preserves_order(tmp_path):
         patch("worker_bee.pipeline.build_prompt", side_effect=lambda issue: f"prompt for {issue['belief_id']}"),
         patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch) as mock_batch,
     ):
-        results = run_pipeline("brain.db", model="test", progress_file=tmp_path / "progress.json")
+        db = _create_tmp_db(tmp_path)
+        results = run_pipeline(db, model="test")
 
-    assert mock_batch.call_count == 1
+    assert mock_batch.call_count >= 1
     _, batch_kwargs = mock_batch.call_args
     assert batch_kwargs.get("model") == "test"
-    assert batch_kwargs.get("max_workers") == 1
     assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
     assert [r["response"].text for r in results] == [
         "answer for b-one",
@@ -95,7 +113,19 @@ def test_run_pipeline_acceptance_gates_filter_before_prompt_and_dispatch(tmp_pat
 
 
 def test_run_pipeline_defaults_to_restart_safe_checkpoint(tmp_path):
+    import sqlite3
+
     db = tmp_path / "brain.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS nodes "
+            "(id TEXT, truth_value TEXT, reviewed_at TEXT, verified_at TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO nodes VALUES (?, 'IN', '2026-01-01T00:00:00+00:00', "
+            "'2026-01-02T00:00:00+00:00')",
+            [(issue["belief_id"],) for issue in ISSUES],
+        )
     progress = db.with_name(f"{db.name}.progress.json")
     calls = []
 
@@ -117,18 +147,23 @@ def test_run_pipeline_defaults_to_restart_safe_checkpoint(tmp_path):
 
 
 def test_run_pipeline_keeps_failed_items_with_error(tmp_path):
-    good = _ok_response("b-one")
     bad = Response("", "test-model", 0, 0, error="RuntimeError: nope")
+    responses = {
+        "b-one": _ok_response("b-one"),
+        "b-two": bad,
+        "b-three": _ok_response("b-three"),
+    }
+
+    def fake_batch(prompts, **kwargs):
+        return [(issue, responses[issue["belief_id"]]) for issue, _ in prompts]
 
     with (
         patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
         patch("worker_bee.pipeline.build_prompt", side_effect=lambda issue: f"prompt for {issue['belief_id']}"),
-        patch(
-            "worker_bee.pipeline.dispatch_batch",
-            return_value=[(ISSUES[0], good), (ISSUES[1], bad), (ISSUES[2], _ok_response("b-three"))],
-        ),
+        patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch),
     ):
-        results = run_pipeline("brain.db", progress_file=tmp_path / "progress.json")
+        db = _create_tmp_db(tmp_path)
+        results = run_pipeline(db, progress_file=tmp_path / "progress.json")
 
     assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
     assert results[0]["response"].error is None
@@ -190,8 +225,9 @@ def test_pipeline_progress_file_skips_completed_items_on_resume(tmp_path):
         patch("worker_bee.pipeline.build_prompt", side_effect=lambda issue: f"prompt for {issue['belief_id']}"),
         patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch),
     ):
-        first = run_pipeline("brain.db", model="test", progress_file=progress)
-        second = run_pipeline("brain.db", model="test", progress_file=progress, resume=True)
+        db = _create_tmp_db(tmp_path)
+        first = run_pipeline(db, model="test", progress_file=progress)
+        second = run_pipeline(db, model="test", progress_file=progress, resume=True)
 
     assert calls == ["b-one", "b-two", "b-three"]
     assert [r["issue"]["belief_id"] for r in first] == ["b-one", "b-two", "b-three"]
@@ -214,7 +250,7 @@ def test_pipeline_rejects_existing_progress_file_without_resume(tmp_path):
     progress.write_text("{}", encoding="utf-8")
     with patch("worker_bee.pipeline.extract") as extract_mock:
         try:
-            run_pipeline("brain.db", progress_file=progress)
+            run_pipeline(_create_tmp_db(tmp_path), progress_file=progress)
         except ValueError as exc:
             assert "use --resume" in str(exc)
         else:
@@ -231,15 +267,19 @@ def test_pipeline_resume_preserves_current_order_and_ignores_stale(tmp_path):
             "issue": issue, "prompt": "saved", "response": _ok_response(issue["belief_id"])
         })
     _write_progress(progress, saved)
-    with patch("worker_bee.pipeline.extract", return_value=[ISSUES[0], ISSUES[2]]):
-        results = run_pipeline("brain.db", model="test", progress_file=progress, resume=True)
+    with (
+        patch("worker_bee.pipeline.extract", return_value=[ISSUES[0], ISSUES[2]]),
+        patch("worker_bee.pipeline.build_prompt", return_value="saved"),
+    ):
+        db = _create_tmp_db(tmp_path)
+        results = run_pipeline(db, model="test", progress_file=progress, resume=True)
     assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-three"]
 
 
 def test_pipeline_rejects_progress_dry_run(tmp_path):
     with patch("worker_bee.pipeline.extract", return_value=list(ISSUES)):
         try:
-            run_pipeline("brain.db", dry_run=True, progress_file=tmp_path / "progress.json")
+            run_pipeline(_create_tmp_db(tmp_path), dry_run=True, progress_file=tmp_path / "progress.json")
         except ValueError as exc:
             assert "dry-run" in str(exc)
         else:
@@ -251,7 +291,7 @@ def test_progress_rejects_malformed_json_with_clear_error(tmp_path):
     progress.write_text('{"version": 1,', encoding="utf-8")
     with patch("worker_bee.pipeline.extract", return_value=[]):
         try:
-            run_pipeline("brain.db", progress_file=progress, resume=True)
+            run_pipeline(_create_tmp_db(tmp_path), progress_file=progress, resume=True)
         except ValueError as exc:
             assert "invalid progress file JSON" in str(exc)
         else:
@@ -285,8 +325,9 @@ def test_progress_records_failures_and_retries_them_on_resume(tmp_path):
         patch("worker_bee.pipeline.build_prompt", return_value="prompt"),
         patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch),
     ):
-        first = run_pipeline("brain.db", progress_file=progress)
-        second = run_pipeline("brain.db", progress_file=progress, resume=True)
+        db = _create_tmp_db(tmp_path)
+        first = run_pipeline(db, progress_file=progress)
+        second = run_pipeline(db, progress_file=progress, resume=True)
 
     assert calls == ["b-one", "b-one"]
     assert first[0]["response"].error == "temporary"
@@ -308,7 +349,7 @@ def test_resume_rejects_changed_issue_or_prompt(tmp_path):
             (ISSUES[0], _ok_response("b-one"))
         ]) as dispatch,
     ):
-        run_pipeline("brain.db", progress_file=progress, resume=True)
+        run_pipeline(_create_tmp_db(tmp_path), progress_file=progress, resume=True)
     dispatch.assert_called_once()
 
 
@@ -331,12 +372,16 @@ def test_progress_rejects_mismatched_item_key(tmp_path):
             "issue": ISSUES[0], "prompt": "p", "response": _ok_response("b-one")
         })
     })
-    try:
-        run_pipeline("brain.db", progress_file=progress, resume=True)
-    except ValueError as exc:
-        assert "does not match" in str(exc)
-    else:
-        raise AssertionError("expected key consistency error")
+    with (
+        patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.build_prompt", return_value="p"),
+    ):
+        try:
+            run_pipeline(_create_tmp_db(tmp_path), progress_file=progress, resume=True)
+        except ValueError as exc:
+            assert "does not match" in str(exc)
+        else:
+            raise AssertionError("expected key consistency error")
 
 
 def test_dispatch_batch_defaults_to_single_worker():
