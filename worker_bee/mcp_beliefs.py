@@ -122,10 +122,15 @@ class McpBeliefStore:
         texts = [c.get("text", "") for c in content if c.get("type") == "text"]
         return "\n".join(texts)
 
-    def search(self, query: str, limit: int = 20) -> str:
+    def search(self, query: str, limit: int = 20, format: str = "full") -> str:
         args: dict = {"query": query}
         if self.domain_id:
             args["domain"] = self.domain_id
+        # Forward non-default output formats so ``names-only`` is honoured on
+        # the MCP path too.  The default is left off the wire so the backend
+        # keeps its own default formatting.
+        if format and format != "full":
+            args["format"] = format
         return self._call("search", args)
 
     def show(self, node_id: str) -> str:

@@ -41,7 +41,8 @@ preserved between prompts. To remember things across prompts:
   and sessions, and each has a stable name for update_note / delete_note.
 - Use add_belief to record durable conclusions, discoveries, or claims.
   Notes are scratch; beliefs are knowledge.
-- Use search_beliefs to recall prior beliefs.
+- Use search_beliefs to recall prior beliefs. Use format="names-only" for
+  broad orientation, then show_belief for full text on specific beliefs.
 
 Within a single prompt you have limited context. Take notes as you work:
 

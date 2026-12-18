@@ -339,6 +339,15 @@ BELIEF_TOOLS = [
                     "type": "integer",
                     "description": "Max results to return (default: 20)",
                 },
+                "format": {
+                    "type": "string",
+                    "description": (
+                        "Output format — 'full' (default: id plus the first 120 "
+                        "chars of text) or 'names-only' (id only, ~6.5x fewer "
+                        "tokens). Use 'names-only' for broad orientation, then "
+                        "show_belief for the beliefs you need full text on."
+                    ),
+                },
             },
             "required": ["query"],
         },
@@ -704,10 +713,12 @@ class NoteStore:
 
 
 class BeliefStore:
-    """Layered belief store: local brain (read/write) over hive (read-only).
+    """Layered belief configuration and ID bookkeeping.
 
-    Reads union both layers. Writes go to local only. ID conflicts
-    between layers are errors — no silent shadowing.
+    Holds the local brain and hive database paths. Read/write operations live
+    in the belief tool helpers (``_search_beliefs``, ``_show_belief``, …),
+    which union both layers for reads and write to the local layer only. ID
+    conflicts between layers are errors — no silent shadowing.
     """
 
     def __init__(self, local_path: str | None = None, hive_path: str | None = None):
@@ -1055,7 +1066,11 @@ def _execute_mcp_belief_tool(mcp, name: str, tool_input: dict) -> str:
         if name == "show_belief":
             return mcp.show(tool_input["id"])
         elif name == "search_beliefs":
-            return mcp.search(tool_input["query"], tool_input.get("limit", 20))
+            return mcp.search(
+                tool_input["query"],
+                tool_input.get("limit", 20),
+                tool_input.get("format", "full"),
+            )
         elif name == "list_blockers":
             return mcp.list_beliefs(truth_value="IN")
         elif name == "add_belief":
@@ -1153,7 +1168,11 @@ def _execute_tool(name: str, tool_input: dict) -> str:
     elif name == "show_belief":
         return _show_belief(tool_input["id"])
     elif name == "search_beliefs":
-        return _search_beliefs(tool_input["query"], tool_input.get("limit", 20))
+        return _search_beliefs(
+            tool_input["query"],
+            tool_input.get("limit", 20),
+            tool_input.get("format", "full"),
+        )
     elif name == "list_blockers":
         return _list_blockers()
     elif name == "add_belief":
@@ -2075,7 +2094,7 @@ def _show_belief(belief_id):
         return f"Error: {e}"
 
 
-def _search_beliefs(query, limit=20):
+def _search_beliefs(query, limit=20, format="full"):
     if not _belief_store.has_any:
         return "Error: no belief database configured for this session"
     try:
@@ -2105,7 +2124,10 @@ def _search_beliefs(query, limit=20):
             return f"No beliefs matching '{query}'"
         lines = []
         for r in all_results:
-            lines.append(f"[{r.get('truth_value', '?')}] {r['id']}: {r.get('text', '')[:120]}")
+            if format == "names-only":
+                lines.append(f"[{r.get('truth_value', '?')}] {r['id']}")
+            else:
+                lines.append(f"[{r.get('truth_value', '?')}] {r['id']}: {r.get('text', '')[:120]}")
         return "\n".join(lines)
     except Exception as e:
         return f"Error: {e}"

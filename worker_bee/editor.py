@@ -67,6 +67,9 @@ Work through your task step by step:
 Be precise with edits. Always read a file before editing it. Prefer small,
 targeted changes over rewriting entire files.
 
+When searching beliefs, use format="names-only" for broad orientation.
+Use show_belief for full text on specific beliefs you need to reason about.
+
 ## Task
 
 """
@@ -108,6 +111,9 @@ The entry should contain:
 - What you found or changed
 - Beliefs you added
 - Any open questions or follow-up work needed
+
+When searching beliefs, use format="names-only" for broad orientation.
+Use show_belief for full text on specific beliefs you need to reason about.
 
 ## Task
 
