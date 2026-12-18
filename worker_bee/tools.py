@@ -747,6 +747,10 @@ class BeliefStore:
         try:
             conn = sqlite_utils.connect(db_path, read_only=read_only)
         except sqlite3.OperationalError:
+            if not read_only:
+                # A writable layer that cannot be opened is a configuration
+                # error: report it rather than silently reporting "no beliefs".
+                raise
             # A read-only connection to a missing/unreadable hive cannot be
             # opened, which is equivalent to "it has no beliefs of its own".
             return set()
@@ -803,7 +807,9 @@ class BeliefStore:
     def id_exists_in_local(self, belief_id: str) -> bool:
         if not self.local_path:
             return False
-        conn = sqlite_utils.connect(self.local_path)
+        # Existence is a read: do not re-run the WAL configuration pragmas (and
+        # rewrite the header) on every check.
+        conn = sqlite_utils.connect(self.local_path, read_only=True)
         try:
             row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
         finally:

@@ -89,18 +89,24 @@ def review_unreviewed(
     Returns a list of ReviewResult for each belief reviewed.
     """
     db_path = Path(db_path)
-    conn = sqlite_utils.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    # The candidate scan is a read path and must not mutate the database, so a
+    # dry run leaves the header (journal mode) untouched.  ``_update_db`` is
+    # the write path and configures the connection it writes through.
+    conn = sqlite_utils.connect(db_path, read_only=True)
+    try:
+        conn.row_factory = sqlite3.Row
 
-    rows = conn.execute("""
-        SELECT id, text, source
-        FROM nodes
-        WHERE truth_value = 'IN'
-          AND created_at != ''
-          AND (reviewed_at IS NULL OR reviewed_at = '')
-          AND source != ''
-        ORDER BY id
-    """).fetchall()
+        rows = conn.execute("""
+            SELECT id, text, source
+            FROM nodes
+            WHERE truth_value = 'IN'
+              AND created_at != ''
+              AND (reviewed_at IS NULL OR reviewed_at = '')
+              AND source != ''
+            ORDER BY id
+        """).fetchall()
+    finally:
+        conn.close()
 
     if limit is not None:
         rows = rows[:limit]
@@ -108,7 +114,6 @@ def review_unreviewed(
     if not rows:
         print("No unreviewed beliefs with sources found.", file=sys.stderr)
         logger.info("review: no unreviewed beliefs with sources in %s", db_path)
-        conn.close()
         return []
 
     print(f"Found {len(rows)} unreviewed belief(s) to review.", file=sys.stderr)
@@ -181,7 +186,6 @@ def review_unreviewed(
         if total_retracted:
             print(f"  Retracted {total_retracted} inaccurate belief(s).", file=sys.stderr)
 
-    conn.close()
     return all_results
 
 
@@ -270,6 +274,11 @@ def _update_db(
 ) -> None:
     """Write review results back to reasons.db via ftl-reasons API."""
     from reasons.api import retract_node, _with_network
+
+    # This is the write path, so it -- not the read-only candidate scan -- is
+    # what configures the database for concurrent access.  A dry run never
+    # reaches here and therefore leaves the header untouched.
+    sqlite_utils.connect(db_path).close()
 
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
 

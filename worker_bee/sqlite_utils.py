@@ -15,10 +15,14 @@ safety before it is used:
 
 ``journal_mode = WAL`` rewrites the database header and is therefore a
 persistent mutation of the database file, so it is only performed by callers
-that already own writes to that file (the local brain).  Modules that the
-architecture treats as read-only -- the extractor, fixer, tracer and the
-verifier's scans -- pass ``read_only=True`` instead.  Such a connection is
-opened with a ``file:...?mode=ro`` URI, which means:
+that already own writes to that file (the local brain).  That is a deliberate
+exception to the "every belief mutation goes through the ftl-reasons API"
+rule: this module configures the SQLite *file* (journal mode, ``synchronous``)
+around the API rather than writing belief data itself, and it never runs on a
+database this process does not own.  Modules that the
+architecture treats as read-only -- the extractor, fixer, tracer, reviewer's
+candidate scan and the verifier's scans -- pass ``read_only=True`` instead.
+Such a connection is opened with a ``file:...?mode=ro`` URI, which means:
 
 * the database is opened read-only at the filesystem level, so a hive on a
   read-only mount (or owned by another user) is readable rather than failing on
@@ -96,6 +100,14 @@ def configure(
     # weaken durability, so it is skipped unless the conversion took effect.
     if _enable_wal(conn):
         _apply_pragma(conn, "PRAGMA synchronous = NORMAL")
+    else:
+        # This is the read-write path: a connection that stayed in rollback
+        # mode gives up reader/writer concurrency, so surface the degradation
+        # instead of letting the caller assume the configuration took effect.
+        logger.warning(
+            "sqlite: read-write connection is not in WAL mode; "
+            "concurrent readers and writers may block or fail"
+        )
     return conn
 
 

@@ -116,106 +116,112 @@ def filter_acceptance_gates(
 def _find_gated(db_path: str) -> list[dict]:
     """Find nodes that are IN, unverified, and have an OUT antecedent."""
     conn = sqlite_utils.connect(db_path, read_only=True)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute("""
-        SELECT j.node_id, j.antecedents_json, n.text, n.source
-        FROM justifications j
-        JOIN nodes n ON n.id = j.node_id
-        WHERE n.truth_value = 'IN'
-          AND (n.verified_at IS NULL OR n.verified_at = '')
-        ORDER BY j.rowid
-    """).fetchall()
+    issues: list[dict] = []
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("""
+            SELECT j.node_id, j.antecedents_json, n.text, n.source
+            FROM justifications j
+            JOIN nodes n ON n.id = j.node_id
+            WHERE n.truth_value = 'IN'
+              AND (n.verified_at IS NULL OR n.verified_at = '')
+            ORDER BY j.rowid
+        """).fetchall()
 
-    issues = []
-    issues_by_node = {}
-    out_names_by_node = {}
-    for row in rows:
-        antecedents = json.loads(row["antecedents_json"])
-        if not antecedents:
-            continue
+        issues_by_node = {}
+        out_names_by_node = {}
+        for row in rows:
+            antecedents = json.loads(row["antecedents_json"])
+            if not antecedents:
+                continue
 
-        placeholders = ",".join("?" for _ in antecedents)
-        out_ids = {
-            out_ant["id"]
-            for out_ant in conn.execute(
-                f"SELECT id FROM nodes WHERE id IN ({placeholders}) AND truth_value = 'OUT'",
-                antecedents,
-            )
-        }
-
-        node_id = row["node_id"]
-        out_names = out_names_by_node.setdefault(node_id, [])
-        for antecedent in antecedents:
-            if antecedent in out_ids and antecedent not in out_names:
-                out_names.append(antecedent)
-        if not out_names:
-            continue
-
-        issue = issues_by_node.get(node_id)
-        if issue is None:
-            issue = {
-                "id": f"gated-{len(issues)}",
-                "type": "gated",
-                "belief_id": node_id,
-                "belief_text": row["text"],
-                "source_files": _parse_sources(row["source"]),
-                "description": "",
+            placeholders = ",".join("?" for _ in antecedents)
+            out_ids = {
+                out_ant["id"]
+                for out_ant in conn.execute(
+                    f"SELECT id FROM nodes WHERE id IN ({placeholders}) AND truth_value = 'OUT'",
+                    antecedents,
+                )
             }
-            issues_by_node[node_id] = issue
-            issues.append(issue)
 
-        issue["description"] = (
-            f"Node is IN but antecedent(s) {', '.join(out_names)} are OUT"
-        )
+            node_id = row["node_id"]
+            out_names = out_names_by_node.setdefault(node_id, [])
+            for antecedent in antecedents:
+                if antecedent in out_ids and antecedent not in out_names:
+                    out_names.append(antecedent)
+            if not out_names:
+                continue
 
-    conn.close()
+            issue = issues_by_node.get(node_id)
+            if issue is None:
+                issue = {
+                    "id": f"gated-{len(issues)}",
+                    "type": "gated",
+                    "belief_id": node_id,
+                    "belief_text": row["text"],
+                    "source_files": _parse_sources(row["source"]),
+                    "description": "",
+                }
+                issues_by_node[node_id] = issue
+                issues.append(issue)
+
+            issue["description"] = (
+                f"Node is IN but antecedent(s) {', '.join(out_names)} are OUT"
+            )
+    finally:
+        conn.close()
+
     return issues
 
 
 def _find_contradictions(db_path: str) -> list[dict]:
     """Find nogoods where all member nodes are still IN."""
     conn = sqlite_utils.connect(db_path, read_only=True)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute("SELECT id, nodes_json FROM nogoods").fetchall()
-
     issues = []
-    for row in rows:
-        members = json.loads(row["nodes_json"])
-        if len(members) < 2:
-            continue
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT id, nodes_json FROM nogoods").fetchall()
 
-        placeholders = ",".join("?" for _ in members)
-        in_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE id IN ({placeholders}) AND truth_value = 'IN'",
-            members,
-        ).fetchone()["c"]
+        for row in rows:
+            members = json.loads(row["nodes_json"])
+            if len(members) < 2:
+                continue
 
-        if in_count == len(members):
-            issues.append({
-                "id": f"contradiction-{len(issues)}",
-                "type": "contradiction",
-                "belief_id": " vs ".join(members),
-                "belief_text": "",
-                "source_files": [],
-                "description": f"Nogood {row['id']}: all {len(members)} members are IN",
-            })
+            placeholders = ",".join("?" for _ in members)
+            in_count = conn.execute(
+                f"SELECT COUNT(*) as c FROM nodes WHERE id IN ({placeholders}) AND truth_value = 'IN'",
+                members,
+            ).fetchone()["c"]
 
-    conn.close()
+            if in_count == len(members):
+                issues.append({
+                    "id": f"contradiction-{len(issues)}",
+                    "type": "contradiction",
+                    "belief_id": " vs ".join(members),
+                    "belief_text": "",
+                    "source_files": [],
+                    "description": f"Nogood {row['id']}: all {len(members)} members are IN",
+                })
+    finally:
+        conn.close()
+
     return issues
 
 
 def _find_stale(db_path: str) -> list[dict]:
     """Find nodes whose source files may have changed since derivation."""
     conn = sqlite_utils.connect(db_path, read_only=True)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute("""
-        SELECT id, text, source, source_hash, created_at
-        FROM nodes
-        WHERE truth_value = 'IN'
-          AND source != ''
-          AND created_at != ''
-    """).fetchall()
-    conn.close()
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("""
+            SELECT id, text, source, source_hash, created_at
+            FROM nodes
+            WHERE truth_value = 'IN'
+              AND source != ''
+              AND created_at != ''
+        """).fetchall()
+    finally:
+        conn.close()
 
     issues = []
     for row in rows:
@@ -239,15 +245,17 @@ def _find_stale(db_path: str) -> list[dict]:
 def _find_unreviewed(db_path: str) -> list[dict]:
     """Find derived nodes that haven't been reviewed."""
     conn = sqlite_utils.connect(db_path, read_only=True)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute("""
-        SELECT id, text, source
-        FROM nodes
-        WHERE truth_value = 'IN'
-          AND created_at != ''
-          AND (reviewed_at IS NULL OR reviewed_at = '')
-    """).fetchall()
-    conn.close()
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("""
+            SELECT id, text, source
+            FROM nodes
+            WHERE truth_value = 'IN'
+              AND created_at != ''
+              AND (reviewed_at IS NULL OR reviewed_at = '')
+        """).fetchall()
+    finally:
+        conn.close()
 
     return [
         {
