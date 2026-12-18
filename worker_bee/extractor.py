@@ -226,7 +226,10 @@ def _find_stale(db_path: str) -> list[dict]:
 
 
 def _find_unreviewed(db_path: str) -> list[dict]:
-    """Find derived nodes that haven't been reviewed."""
+    """Find derived nodes that haven't been reviewed.
+
+    Nodes whose ``created_at`` is empty are skipped as well as reviewed ones.
+    """
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     rows = conn.execute("""
@@ -251,6 +254,22 @@ def _find_unreviewed(db_path: str) -> list[dict]:
     ]
 
 
+def _normalize_iso(iso_str: str) -> str:
+    """Make an ISO 8601 UTC timestamp parseable on Python 3.10.
+
+    ``datetime.fromisoformat`` only accepts a trailing ``Z`` (UTC designator)
+    from Python 3.11 onward, so rewrite it as an explicit ``+00:00`` offset.
+
+    Non-``str`` values are returned unchanged so that ``fromisoformat`` still
+    raises the ``TypeError`` that callers already handle.
+    """
+    if not isinstance(iso_str, str):
+        return iso_str
+    if iso_str.endswith("Z"):
+        return iso_str[:-1] + "+00:00"
+    return iso_str
+
+
 def _valid_timestamp(value: object) -> bool:
     """Return whether an acceptance field contains a valid ISO timestamp."""
     if not isinstance(value, str) or not value.strip():
@@ -259,7 +278,7 @@ def _valid_timestamp(value: object) -> bool:
     if "T" not in timestamp and " " not in timestamp:
         return False
     try:
-        datetime.fromisoformat(timestamp)
+        datetime.fromisoformat(_normalize_iso(timestamp))
     except ValueError:
         return False
     return True
@@ -274,7 +293,7 @@ def _parse_sources(source: str | None) -> list[str]:
 def _iso_to_ts(iso_str: str) -> float:
     from datetime import datetime, timezone
     try:
-        dt = datetime.fromisoformat(iso_str)
+        dt = datetime.fromisoformat(_normalize_iso(iso_str))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()

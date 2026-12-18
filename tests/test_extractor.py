@@ -311,6 +311,64 @@ def test_extract_unreviewed_skips_reviewed(reasons_db):
     assert len(issues) == 0
 
 
+def test_normalize_iso_rewrites_z_designator():
+    from worker_bee.extractor import _normalize_iso
+
+    assert _normalize_iso("2026-01-01T00:00:00Z") == "2026-01-01T00:00:00+00:00"
+    assert _normalize_iso("2026-01-01T00:00:00+00:00") == "2026-01-01T00:00:00+00:00"
+    assert _normalize_iso("2026-01-01T00:00:00") == "2026-01-01T00:00:00"
+    # Only the ISO 8601 uppercase designator is special-cased; behaviour for
+    # everything else matches datetime.fromisoformat on 3.11+.
+    assert _normalize_iso("2026-01-01T00:00:00z") == "2026-01-01T00:00:00z"
+    # Non-string values pass through untouched so the parse step still raises
+    # the TypeError that _iso_to_ts already handles.
+    assert _normalize_iso(None) is None
+    assert _normalize_iso(1234) == 1234
+
+
+def test_filter_acceptance_gates_accepts_z_suffix_timestamps(reasons_db):
+    """Trailing 'Z' must be accepted on Python 3.10 where fromisoformat rejects it."""
+    with sqlite3.connect(str(reasons_db)) as conn:
+        conn.execute(
+            "INSERT INTO nodes (id, text, truth_value, reviewed_at, verified_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("zulu", "Zulu", "IN", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"),
+        )
+    issues = [{"belief_id": "zulu"}]
+    assert filter_acceptance_gates(
+        reasons_db, issues, require_reviewed=True, require_verified=True
+    ) == [issues[0]]
+
+
+def test_iso_to_ts_parses_z_suffix():
+    from worker_bee.extractor import _iso_to_ts
+
+    assert _iso_to_ts("2026-01-01T00:00:00Z") == _iso_to_ts("2026-01-01T00:00:00+00:00")
+    assert _iso_to_ts("2026-01-01T00:00:00Z") > 0.0
+    assert _iso_to_ts("2026-01-01T00:00:00") > 0.0
+    assert _iso_to_ts("not-a-timestamp") == 0.0
+    # Non-string inputs must still be swallowed rather than raising.
+    assert _iso_to_ts(None) == 0.0
+    assert _iso_to_ts(1234) == 0.0
+
+
+def test_extract_stale_handles_z_suffix_created_at(reasons_db, tmp_path):
+    """A future 'Z' created_at must not be treated as epoch 0 (always stale)."""
+    source = tmp_path / "source.md"
+    source.write_text("content")
+
+    conn = sqlite3.connect(str(reasons_db))
+    conn.execute(
+        "INSERT INTO nodes (id, text, truth_value, source, created_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        ("node-a", "Future belief", "IN", str(source), "2999-01-01T00:00:00Z"),
+    )
+    conn.commit()
+    conn.close()
+
+    assert extract(reasons_db, types=["stale"]) == []
+
+
 def test_extract_type_filter(reasons_db):
     conn = sqlite3.connect(str(reasons_db))
     conn.execute(
