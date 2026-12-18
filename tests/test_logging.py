@@ -438,6 +438,45 @@ def test_run_pipeline_logs_one_error_per_failed_item_without_checkpoint(
     ]
 
 
+def test_run_pipeline_batch_warning_names_the_affected_issue(monkeypatch, caplog):
+    import logging
+
+    from worker_bee import pipeline
+
+    issues = [
+        {"type": "gated", "belief_id": "b-one", "source": "docs/one.md"},
+        {"type": "gated", "belief_id": "b-two", "source": "docs/two.md"},
+    ]
+
+    def boom(prompts, **_kwargs):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(pipeline, "extract", lambda *_args, **_kwargs: [dict(i) for i in issues])
+    monkeypatch.setattr(
+        pipeline, "filter_acceptance_gates",
+        lambda _db, extracted, **_kwargs: [dict(i) for i in extracted],
+    )
+    monkeypatch.setattr(pipeline, "build_prompt", lambda *_args, **_kwargs: "a prompt")
+    monkeypatch.setattr(pipeline, "dispatch_batch", boom)
+    caplog.set_level(logging.DEBUG, logger="worker_bee.pipeline")
+
+    pipeline._run_pipeline(
+        "brain.db", model="fake:model", dry_run=False, max_workers=1,
+        progress_file=None, resume=False,
+        require_reviewed=False, require_verified=False,
+    )
+
+    # A batch-level warning without an issue identifier is unactionable when
+    # several items fail, so it names the item the batch started at.
+    batch_warnings = [
+        record.getMessage() for record in caplog.records
+        if record.name == "worker_bee.pipeline" and record.levelno == logging.WARNING
+        and "pipeline batch dispatch failed" in record.getMessage()
+    ]
+    assert len(batch_warnings) == 1
+    assert "for 2 prompt(s) starting at [gated] b-one" in batch_warnings[0]
+
+
 def test_execute_tool_logs_call_and_failure(tmp_path):
     import io
 

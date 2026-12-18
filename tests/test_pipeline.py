@@ -70,6 +70,21 @@ def _create_tmp_db(tmp_path):
     return str(db_path)
 
 
+@pytest.fixture(autouse=True)
+def restore_workspace_root():
+    """Restore the process-wide workspace root configured by the pipeline.
+
+    Some tests call ``_run_pipeline`` directly, which configures the global
+    workspace root as a side effect; without this the root would leak into
+    later tests in the same session.
+    """
+    from worker_bee.workspace import get_workspace_root, set_workspace_root
+
+    previous = get_workspace_root()
+    yield
+    set_workspace_root(previous)
+
+
 def _ok_response(belief_id: str) -> Response:
     return Response(f"answer for {belief_id}", "test-model", 10, 5)
 
@@ -463,7 +478,7 @@ def test_run_pipeline_isolates_issue_that_raises_during_dispatch(tmp_path):
     assert dispatched == ["b-one", "b-two", "b-two", "b-three"]
 
 
-def test_run_pipeline_isolates_issue_that_fails_prompt_building():
+def test_run_pipeline_isolates_issue_that_fails_prompt_building(tmp_path):
     def fake_prompt(issue, **kwargs):
         if issue["belief_id"] == "b-two":
             raise ValueError("unbuildable prompt")
@@ -471,19 +486,96 @@ def test_run_pipeline_isolates_issue_that_fails_prompt_building():
 
     with (
         patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.filter_acceptance_gates", side_effect=lambda _db, issues, **kwargs: issues),
         patch("worker_bee.pipeline.build_prompt", side_effect=fake_prompt),
         patch("worker_bee.pipeline.dispatch_batch", side_effect=lambda prompts, **kwargs: [
             (issue, _ok_response(issue["belief_id"])) for issue, _ in prompts
         ]) as dispatch,
     ):
-        results = run_pipeline("brain.db", dry_run=True)
+        results = run_pipeline(
+            "brain.db", model="test", progress_file=tmp_path / "progress.json"
+        )
+
+    # The failing issue becomes an error result in extraction order and the
+    # remaining issues still dispatch.
+    assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
+    assert [r["prompt"] for r in results] == ["prompt for b-one", "", "prompt for b-three"]
+    assert results[0]["response"].error is None
+    assert results[1]["response"].error == "ValueError: unbuildable prompt"
+    assert results[2]["response"].error is None
+    dispatched = [call.args[0][0][0]["belief_id"] for call in dispatch.call_args_list]
+    assert dispatched == ["b-one", "b-three"]
+
+
+def test_run_pipeline_dry_run_skips_issue_that_fails_prompt_building(capsys):
+    def fake_prompt(issue, **kwargs):
+        if issue["belief_id"] == "b-two":
+            raise ValueError("unbuildable prompt")
+        return f"prompt for {issue['belief_id']}"
+
+    with (
+        patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.filter_acceptance_gates", side_effect=lambda _db, issues, **kwargs: issues),
+        patch("worker_bee.pipeline.build_prompt", side_effect=fake_prompt),
+        patch("worker_bee.pipeline.dispatch_batch") as dispatch,
+    ):
+        results = run_pipeline("brain.db", model="test", dry_run=True)
+
+    # Dry-run output stays homogeneous: every record keeps response=None,
+    # including the issue whose prompt could not be built, and that issue is
+    # still reported in extraction order with an empty prompt.
+    assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
+    assert all(r["response"] is None for r in results)
+    assert [r["prompt"] for r in results] == ["prompt for b-one", "", "prompt for b-three"]
+    captured = capsys.readouterr()
+    assert "Prompt build failed: [gated] b-two: ValueError: unbuildable prompt" in captured.err
+    dispatch.assert_not_called()
+
+
+def test_run_pipeline_dry_run_reports_every_issue_when_all_prompts_fail(capsys):
+    with (
+        patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.filter_acceptance_gates", side_effect=lambda _db, issues, **kwargs: issues),
+        patch("worker_bee.pipeline.build_prompt", side_effect=OSError("source exploded")),
+        patch("worker_bee.pipeline.dispatch_batch") as dispatch,
+    ):
+        results = run_pipeline("brain.db", model="test", dry_run=True)
 
     assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
-    assert [r["prompt"] for r in results] == [
-        "prompt for b-one", "", "prompt for b-three"
-    ]
-    assert results[1]["response"].error == "ValueError: unbuildable prompt"
+    assert all(r["response"] is None for r in results)
+    captured = capsys.readouterr()
+    assert captured.err.count("Prompt build failed") == 3
     dispatch.assert_not_called()
+
+
+def test_prompt_build_failure_is_retried_on_resume(tmp_path):
+    progress = tmp_path / "progress.json"
+    prompts = []
+
+    def fake_prompt(issue, **kwargs):
+        prompts.append(issue["belief_id"])
+        if issue["belief_id"] == "b-two" and prompts.count("b-two") == 1:
+            raise ValueError("unbuildable prompt")
+        return f"prompt for {issue['belief_id']}"
+
+    def fake_batch(prompts_, **kwargs):
+        return [(issue, _ok_response(issue["belief_id"])) for issue, _ in prompts_]
+
+    with (
+        patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.filter_acceptance_gates", side_effect=lambda _db, issues, **kwargs: issues),
+        patch("worker_bee.pipeline.build_prompt", side_effect=fake_prompt),
+        patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch),
+    ):
+        first = run_pipeline("brain.db", model="test", progress_file=progress)
+        second = run_pipeline("brain.db", model="test", progress_file=progress, resume=True)
+
+    # The prompt-build failure is never checkpointed, so resuming retries it
+    # while the issues that already succeeded are not dispatched again.
+    assert prompts == ["b-one", "b-two", "b-three", "b-one", "b-two", "b-three"]
+    assert first[1]["response"].error == "ValueError: unbuildable prompt"
+    assert [r["response"].error for r in second] == [None, None, None]
+    assert second[1]["response"].text == "answer for b-two"
 
 
 def test_dispatch_isolated_falls_back_to_per_item_when_batch_raises():
@@ -578,6 +670,35 @@ def test_dispatch_isolated_propagates_memory_error():
             _dispatch_isolated(prompts, model="test", max_workers=1)
 
 
+def test_dispatch_isolated_propagates_programming_errors():
+    from worker_bee.pipeline import _dispatch_isolated
+
+    prompts = [(issue, f"prompt for {issue['belief_id']}") for issue in ISSUES]
+
+    # A bad call is a defect, not a per-item failure: it must not be turned into
+    # one error response per prompt.
+    with patch(
+        "worker_bee.pipeline.dispatch_batch",
+        side_effect=TypeError("unexpected keyword argument"),
+    ):
+        with pytest.raises(TypeError):
+            _dispatch_isolated(prompts, model="test", max_workers=1)
+
+
+def test_dispatch_isolated_propagates_programming_errors_from_per_item_recovery():
+    from worker_bee.pipeline import _dispatch_isolated
+
+    def fake_batch(prompts, **kwargs):
+        if len(prompts) > 1:
+            raise RuntimeError("batch boom")
+        raise TypeError("unexpected keyword argument")
+
+    prompts = [(issue, f"prompt for {issue['belief_id']}") for issue in ISSUES]
+    with patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch):
+        with pytest.raises(TypeError):
+            _dispatch_isolated(prompts, model="test", max_workers=1)
+
+
 def test_run_pipeline_propagates_memory_error_from_prompt_build():
     def fake_prompt(issue, **kwargs):
         raise MemoryError("out of memory")
@@ -631,6 +752,32 @@ def test_run_pipeline_rejects_invalid_max_workers(tmp_path):
     # The worker count is validated before any work starts, so a checkpointed
     # run (which always dispatches with max_workers=1) cannot mask it.
     extract.assert_not_called()
+    dispatch.assert_not_called()
+
+
+def test_run_pipeline_direct_call_rejects_invalid_max_workers_in_checkpoint_mode(tmp_path):
+    from worker_bee.pipeline import _run_pipeline
+
+    with (
+        patch("worker_bee.pipeline.extract", return_value=list(ISSUES)) as extract,
+        patch("worker_bee.pipeline.dispatch_batch") as dispatch,
+    ):
+        with pytest.raises(ValueError, match="max_workers must be a positive integer"):
+            _run_pipeline(
+                "brain.db",
+                model="test",
+                dry_run=False,
+                max_workers=0,
+                # A checkpoint makes every dispatch call use max_workers=1, so
+                # only the up-front validation can catch this.
+                progress_file=tmp_path / "progress.json",
+                resume=False,
+                require_reviewed=False,
+                require_verified=False,
+            )
+
+    extract.assert_not_called()
+    dispatch.assert_not_called()
     dispatch.assert_not_called()
 
 
