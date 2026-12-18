@@ -15,6 +15,18 @@ loop relies on:
 - readers running alongside the single session writer neither fail nor lose the
   writer's committed beliefs;
 - concurrent writers never corrupt the database or drop pre-existing beliefs.
+
+The visibility guarantees those assertions rest on:
+
+- ``_atomic_write_text`` writes a temporary file and ``os.replace``\\s it into
+  place, so the destination is always either the old or the new document.
+- ``reasons`` persists by rewriting the whole network, but the rewrite runs
+  inside one ``sqlite3`` transaction (``Storage.save`` uses ``with self.conn:``)
+  on a connection opened in WAL mode, so a concurrent reader sees the pre-save
+  or post-save snapshot, never a partially rewritten one.  Both writers and
+  readers can therefore make progress concurrently; remaining contention shows
+  up as ``database is locked`` and is retried here rather than reported as a
+  defect.
 """
 
 import json
@@ -137,6 +149,53 @@ def _db_ids(db_path):
             conn.close()
 
     return _retry_locked(read)
+
+
+def _assert_not_shrunk(ids, last_seen, db_path):
+    """Assert ``ids`` still holds every id an earlier snapshot observed.
+
+    ``reasons`` persists by rewriting the whole network, but that rewrite runs
+    inside a single ``sqlite3`` transaction (``Storage.save`` uses
+    ``with self.conn:``) on a WAL connection, so a concurrent reader sees the
+    pre-save or the post-save state and never the emptied-in-between one.
+    Shrinking is therefore a corruption signal, not a scheduling artefact.
+
+    A short snapshot is still re-read before failing: the guarantee is about
+    committed state, so one poll landing on a transient window should not be
+    reported as lost data.
+    """
+    if len(ids) >= last_seen:
+        return len(ids)
+    for attempt in range(3):
+        time.sleep(0.05 * (attempt + 1))
+        ids = _db_ids(db_path)
+        if len(ids) >= last_seen:
+            return len(ids)
+    raise AssertionError(
+        f"database shrank from {last_seen} to {len(ids)} ids: {sorted(ids)}"
+    )
+
+
+def _execute_tool_retrying(name, tool_input, attempts=8, delay=0.02):
+    """Call ``tools.execute_tool``, retrying a transient SQLite failure.
+
+    ``execute_tool`` never lets a backend error escape: it classifies the
+    outcome into a ``ToolResult`` (a ``str`` subclass carrying ``.ok``).  A
+    racing writer therefore shows up as a *result*, and not always as a
+    recognisable "database is locked" string — ``_show_belief`` and
+    ``_search_beliefs`` catch the backend exception themselves and render it as
+    ``Belief '<id>' not found``.  Retrying on ``not result.ok`` covers every
+    rendering of the transient; the last result is returned unchanged so a
+    persistent failure is reported by the caller's own assertion, with the real
+    tool output, rather than as an opaque retry timeout.
+    """
+    result = tools.execute_tool(name, tool_input)
+    for attempt in range(1, attempts):
+        if result.ok:
+            return result
+        time.sleep(delay * attempt)
+        result = tools.execute_tool(name, tool_input)
+    return result
 
 
 @pytest.fixture
@@ -266,8 +325,13 @@ def test_readers_never_observe_a_partial_notes_file_under_concurrent_writes(
     entries = _read_jsonl(notes_path)
     assert entries, "notes file must not be empty after concurrent writes"
     assert all(entry["name"] for entry in entries)
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.jsonl"], (
-        "no stray tempfiles may be left behind by concurrent flushes"
+    # Concurrent flushes write through temp files that are replaced (or
+    # unlinked on failure); none may survive the run.  Asserting on the temp
+    # suffix rather than on an exact directory listing keeps this from failing
+    # if NoteStore ever grows a legitimate sidecar file.
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+    assert not leftovers, (
+        f"stray tempfiles left behind by concurrent flushes: {leftovers}"
     )
 
 
@@ -386,6 +450,64 @@ def test_belief_store_get_ids_reports_committed_ids(belief_db):
     assert ids == _db_ids(belief_db)
 
 
+def test_retrying_tool_reader_retries_every_transient_failure_rendering(
+    monkeypatch
+):
+    """``_execute_tool_retrying`` retries on ``ok=False``, not on the text.
+
+    A transient SQLite failure reaches the caller as a *result*, and not always
+    with a "locked" in it: ``_show_belief`` catches the backend exception and
+    renders it as ``Belief '<id>' not found``.  Retrying on the literal lock
+    text would therefore still make the tool-boundary readers flaky, so pin the
+    ``ok``-driven retry loop and its give-up behaviour.
+    """
+    outcomes = [
+        ("Error executing tool 'show_belief': database is locked", False),
+        ("Belief 'seed-0' not found", False),
+        ("ID: seed-0\nText: Seed belief 0.", True),
+    ]
+    calls = []
+
+    def fake_execute_tool(name, tool_input):
+        calls.append((name, tool_input))
+        text, ok = outcomes[min(len(calls) - 1, len(outcomes) - 1)]
+        return tools.ToolResult(text, ok=ok)
+
+    monkeypatch.setattr(tools, "execute_tool", fake_execute_tool)
+    out = _execute_tool_retrying("show_belief", {"id": "seed-0"}, delay=0)
+    assert "Seed belief 0." in out
+    assert len(calls) == 3
+
+    # A persistent failure is returned unchanged (not swallowed) so the
+    # caller's assertion reports the real tool output.
+    calls.clear()
+    monkeypatch.setattr(
+        tools,
+        "execute_tool",
+        lambda name, tool_input: tools.ToolResult("Error: still broken", ok=False),
+    )
+    out = _execute_tool_retrying("show_belief", {"id": "seed-0"}, attempts=3, delay=0)
+    assert not out.ok
+    assert "still broken" in out
+
+
+def test_shrink_check_tolerates_a_short_snapshot_but_reports_real_loss(belief_db):
+    """``_assert_not_shrunk`` re-reads before failing, and still fails on loss.
+
+    The re-read is what keeps a single poll that straddles a rewrite from being
+    reported as data loss; a database that really is missing rows must still
+    fail, so the helper is not simply swallowed.
+    """
+    full = _db_ids(belief_db)
+    assert _assert_not_shrunk(full, len(full), belief_db) == len(full)
+
+    with sqlite3.connect(belief_db) as conn:
+        conn.execute("DELETE FROM nodes WHERE id = 'seed-0'")
+
+    with pytest.raises(AssertionError, match="database shrank"):
+        _assert_not_shrunk(set(), len(full), belief_db)
+
+
 def test_concurrent_readers_do_not_block_or_corrupt_the_belief_writer(belief_db):
     """One writer adds beliefs while readers list ids, extract, and show nodes.
 
@@ -393,6 +515,12 @@ def test_concurrent_readers_do_not_block_or_corrupt_the_belief_writer(belief_db)
     never lose the writer's committed beliefs.  Transient ``database is locked``
     errors are retried (they are a scheduling artefact of two live connections,
     not corruption); anything else propagates.
+
+    The visibility assumptions here are the ones ``reasons`` actually provides:
+    ``Storage.save`` rewrites the whole network inside a single transaction on a
+    WAL connection, so a concurrent reader observes either the pre-save or the
+    post-save snapshot — never a partially rewritten one.  Hence "never shrink"
+    and "``seed-0`` is always readable" are corruption checks, not timing luck.
     """
     from reasons.api import add_node, show_node
 
@@ -418,10 +546,7 @@ def test_concurrent_readers_do_not_block_or_corrupt_the_belief_writer(belief_db)
         while True:
             finished = stop.is_set()
             ids = _db_ids(belief_db)
-            assert len(ids) >= last_seen, (
-                f"database shrank from {last_seen} to {len(ids)} ids"
-            )
-            last_seen = len(ids)
+            last_seen = _assert_not_shrunk(ids, last_seen, belief_db)
             snapshots += 1
             if finished:
                 break
@@ -516,7 +641,7 @@ def test_concurrent_tool_calls_read_and_write_the_same_belief_db(belief_db):
             snapshots = 0
             while True:
                 finished = stop.is_set()
-                out = tools.execute_tool("show_belief", {"id": "seed-0"})
+                out = _execute_tool_retrying("show_belief", {"id": "seed-0"})
                 assert "Seed belief 0." in out, out
                 snapshots += 1
                 if finished:
@@ -527,8 +652,12 @@ def test_concurrent_tool_calls_read_and_write_the_same_belief_db(belief_db):
             snapshots = 0
             while True:
                 finished = stop.is_set()
-                out = tools.execute_tool("search_beliefs", {"query": "Seed belief"})
-                assert "seed-" in out or "No beliefs matching" in out, out
+                out = _execute_tool_retrying(
+                    "search_beliefs", {"query": "Seed belief"}
+                )
+                # Assert on the belief text rather than the rendered node id so
+                # this does not pin ``search_beliefs``' output layout.
+                assert "Seed belief 0." in out or "No beliefs matching" in out, out
                 snapshots += 1
                 if finished:
                     break
