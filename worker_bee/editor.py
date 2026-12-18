@@ -23,6 +23,7 @@ from worker_bee.tools import (
     set_belief_db,
     set_notes_file,
     set_read_only_paths,
+    set_sandbox_read_paths,
     set_workspace_root,
     validate_tool_input,
 )
@@ -291,6 +292,7 @@ def run_edit_loop(
     allow_questions: bool = True,
     workspace_root: str | Path | None = None,
     read_only_paths: str | Path | list[str | Path] | None = None,
+    sandbox_read_paths: str | Path | list[str | Path] | None = None,
     custom_tools: list[dict] | None = None,
 ) -> EditSession:
     """Run a multi-turn code-editing conversation with tool use.
@@ -319,6 +321,7 @@ def run_edit_loop(
     session_started = time.monotonic()
     set_workspace_root(workspace_root)
     set_read_only_paths(read_only_paths)
+    set_sandbox_read_paths(sandbox_read_paths)
     set_notes_file(DEFAULT_NOTES_PATH)
     notes_store = get_notes_store()
     memory = SessionMemory(notes_store=notes_store)

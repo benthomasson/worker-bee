@@ -116,6 +116,9 @@ def _main(argv: list[str] | None = None) -> int:
     sub_fix.add_argument("--read-only", action="append", default=[], metavar="DIR",
                          help="Grant READ-ONLY access to a directory outside the project "
                               "(repeatable; read_file/grep/glob only — writes stay in the project)")
+    sub_fix.add_argument("--sandbox-read", action="append", default=[], metavar="DIR",
+                         help="Add extra read-only paths to the Landlock sandbox for subprocess "
+                              "execution (repeatable; also reads WORKER_BEE_SANDBOX_READ env var)")
     sub_fix.add_argument("--gap", default=None,
                          help="Description of remaining gap from a PARTIAL verify-fix result "
                               "(focuses the fixer on what still needs fixing)")
@@ -139,6 +142,9 @@ def _main(argv: list[str] | None = None) -> int:
     sub_edit.add_argument("--read-only", action="append", default=[], metavar="DIR",
                           help="Grant READ-ONLY access to a directory outside the workspace "
                                "(repeatable; read_file/grep/glob only — writes stay in the workspace)")
+    sub_edit.add_argument("--sandbox-read", action="append", default=[], metavar="DIR",
+                          help="Add extra read-only paths to the Landlock sandbox for subprocess "
+                               "execution (repeatable; also reads WORKER_BEE_SANDBOX_READ env var)")
 
     sub_prompt = subparsers.add_parser("prompt", help="Run a freeform prompt with tool use")
     sub_prompt.add_argument("task", help="The prompt / task description")
@@ -341,6 +347,7 @@ def _main(argv: list[str] | None = None) -> int:
                 truncate_chars=args.truncate_chars,
                 ctx_limit_pct=args.ctx_limit_pct,
                 read_only_paths=args.read_only,
+                sandbox_read_paths=args.sandbox_read,
             )
         except ValueError as e:
             print(f"Error: {e}", file=sys.stderr)

@@ -997,6 +997,7 @@ _belief_store = BeliefStore()
 # read-only root; write tools (write_file, edit_file) and run_command stay
 # confined to the workspace.
 _read_only_roots: list[Path] = []
+_sandbox_read_paths: list[Path] = []
 _edited_files: set[str] = set()
 _ALLOWED_COMMANDS = frozenset({
     "awk", "cat", "cargo", "cut", "diff", "find", "git", "grep", "head",
@@ -1193,6 +1194,38 @@ def set_read_only_paths(paths: str | os.PathLike[str] | list[str | os.PathLike[s
         roots.append(resolved)
     _read_only_roots.clear()
     _read_only_roots.extend(roots)
+
+
+def set_sandbox_read_paths(paths: str | os.PathLike[str] | list[str | os.PathLike[str]] | None) -> None:
+    """Add extra read-only paths to the Landlock sandbox for subprocess execution.
+
+    Unlike read-only roots (which grant read_file/grep/glob access), these paths
+    are only added to the Landlock filesystem sandbox so that commands like
+    ``pytest`` can load packages installed outside the workspace or sys.path.
+
+    Also checks the ``WORKER_BEE_SANDBOX_READ`` environment variable for
+    colon-separated paths to include.
+    """
+    if paths is None:
+        paths = []
+    elif isinstance(paths, (str, os.PathLike)):
+        paths = [paths]
+    env_paths = os.environ.get("WORKER_BEE_SANDBOX_READ", "")
+    if env_paths:
+        paths = list(paths) + env_paths.split(":")
+    roots: list[Path] = []
+    for entry in paths:
+        if not entry:
+            continue
+        root = Path(entry).expanduser()
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if resolved.is_dir():
+            roots.append(resolved)
+    _sandbox_read_paths.clear()
+    _sandbox_read_paths.extend(roots)
 
 
 def _any_allowed_root(path: Path) -> Path | None:
@@ -2231,6 +2264,16 @@ def _run_command(command):
         if executable_path:
             read_paths.add(Path(executable_path).resolve().parent)
         read_paths.update(Path(entry).resolve() for entry in sys.path if entry)
+        read_paths.update(_sandbox_read_paths)
+        env_sandbox = os.environ.get("WORKER_BEE_SANDBOX_READ", "")
+        for p in env_sandbox.split(":"):
+            if p:
+                try:
+                    resolved = Path(p).resolve()
+                    if resolved.is_dir():
+                        read_paths.add(resolved)
+                except OSError:
+                    pass
         result = subprocess.run(
             argv, cwd=workspace_root, shell=False,
             preexec_fn=lambda: _landlock_preexec(
