@@ -21,6 +21,11 @@ ACCEPTANCE_GATES_SQL = (
     "SELECT id, truth_value, reviewed_at, verified_at FROM nodes "
     "WHERE id IN ({placeholders})"
 )
+NOGOODS_SQL = "SELECT id, nodes_json FROM nogoods"
+COUNT_IN_MEMBERS_SQL = (
+    "SELECT COUNT(*) as c FROM nodes WHERE id IN ({placeholders}) "
+    "AND truth_value = 'IN'"
+)
 FIND_GATED_SQL = """
         SELECT j.node_id, j.antecedents_json, n.text, n.source
         FROM justifications j
@@ -48,8 +53,15 @@ FIND_UNREVIEWED_SQL = """
     """
 
 
+_EXTRACT_TYPES = ("gated", "contradiction", "stale", "unreviewed")
+
+
 def extract(db_path: str | Path, *, types: list[str] | None = None) -> list[dict]:
     """Query reasons.db for actionable issues.
+
+    ``types`` narrows extraction to the named issue types; ``None`` or an empty
+    list extracts every type.  Raises ``FileNotFoundError`` when *db_path* does
+    not exist.
 
     Returns a list of issue dicts, each with: id, type, belief_id,
     belief_text, source_files, description.
@@ -60,16 +72,17 @@ def extract(db_path: str | Path, *, types: list[str] | None = None) -> list[dict
         raise FileNotFoundError(f"Database not found: {db_path}")
 
     issues: list[dict] = []
-    all_types = types or ["gated", "contradiction", "stale", "unreviewed"]
+    all_types = types or list(_EXTRACT_TYPES)
 
     if logger.isEnabledFor(logging.DEBUG):
         # Access-path quality is only observable by planning the statements, so
         # report the plans chosen for this database when diagnostics are on.
-        # A partial database (a table this extract type does not need is
-        # missing) must not turn a diagnostic into an extraction failure.
+        # A partial (unplannable statement) or unreadable database must not turn
+        # a diagnostic into an extraction failure, so any sqlite3 error while
+        # planning is reported instead of raised.
         try:
-            access_paths(db_path)
-        except sqlite3.OperationalError as exc:
+            access_paths(db_path, types=all_types)
+        except sqlite3.DatabaseError as exc:
             logger.warning("extract: access path unavailable: %s", exc)
 
     if "gated" in all_types:
@@ -147,7 +160,9 @@ def filter_acceptance_gates(
     ]
 
 
-def access_paths(db_path: str | Path) -> dict[str, list[QueryPlanStep]]:
+def access_paths(
+    db_path: str | Path, *, types: list[str] | None = None
+) -> dict[str, list[QueryPlanStep]]:
     """Return the access path SQLite chooses for each extractor statement.
 
     Extraction is the module's database boundary, so this is where access-path
@@ -155,22 +170,42 @@ def access_paths(db_path: str | Path) -> dict[str, list[QueryPlanStep]]:
     and reports whether it searches an index or scans a table.  Statements with
     variable-length ID lists are planned with a single representative host
     parameter, which is the shape used for a small batch.
+
+    ``types`` narrows the report to the statements a matching :func:`extract`
+    call would run, so a caller asking for one issue type is not told about a
+    table its extraction does not touch.  ``None`` or an empty list reports
+    every statement.  ``acceptance_gates`` is always included because
+    :func:`filter_acceptance_gates` applies to every extraction result.
     """
     db_path = Path(db_path)
     if not db_path.exists():
         raise FileNotFoundError(f"Database not found: {db_path}")
+    selected = types or list(_EXTRACT_TYPES)
     plans = {
         "acceptance_gates": (ACCEPTANCE_GATES_SQL.format(placeholders="?"), ("x",)),
-        "gated": (FIND_GATED_SQL, ()),
-        "gated_out": (FIND_GATED_OUT_SQL.format(placeholders="?"), ("x",)),
-        "stale": (FIND_STALE_SQL, ()),
-        "unreviewed": (FIND_UNREVIEWED_SQL, ()),
     }
-    with sqlite3.connect(str(db_path)) as conn:
+    if "gated" in selected:
+        plans["gated"] = (FIND_GATED_SQL, ())
+        plans["gated_out"] = (FIND_GATED_OUT_SQL.format(placeholders="?"), ("x",))
+    if "contradiction" in selected:
+        plans["nogoods"] = (NOGOODS_SQL, ())
+        plans["count_in_members"] = (
+            COUNT_IN_MEMBERS_SQL.format(placeholders="?"),
+            ("x",),
+        )
+    if "stale" in selected:
+        plans["stale"] = (FIND_STALE_SQL, ())
+    if "unreviewed" in selected:
+        plans["unreviewed"] = (FIND_UNREVIEWED_SQL, ())
+
+    conn = sqlite3.connect(str(db_path))
+    try:
         observed = {
             name: explain_query_plan(conn, sql, params)
             for name, (sql, params) in plans.items()
         }
+    finally:
+        conn.close()
     for name, steps in observed.items():
         logger.debug(
             "extract: %s access path: %s",
@@ -236,7 +271,7 @@ def _find_contradictions(db_path: str) -> list[dict]:
     """Find nogoods where all member nodes are still IN."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    rows = conn.execute("SELECT id, nodes_json FROM nogoods").fetchall()
+    rows = conn.execute(NOGOODS_SQL).fetchall()
 
     issues = []
     for row in rows:
@@ -246,7 +281,7 @@ def _find_contradictions(db_path: str) -> list[dict]:
 
         placeholders = ",".join("?" for _ in members)
         in_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE id IN ({placeholders}) AND truth_value = 'IN'",
+            COUNT_IN_MEMBERS_SQL.format(placeholders=placeholders),
             members,
         ).fetchone()["c"]
 
