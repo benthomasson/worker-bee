@@ -26,7 +26,9 @@ uv pip install -e .
 ```
 
 Backend extras use the same editable install, e.g. `uv pip install -e ".[api]"`
-for the Anthropic `api:`/`vertex:` providers.
+for the Anthropic `api:` provider or `uv pip install -e ".[vertex]"` for the
+Vertex AI `vertex:` provider (`.[api]` installs `langchain-anthropic`, while
+`.[vertex]` installs `langchain-google-vertexai`).
 
 ## Usage
 
@@ -125,6 +127,7 @@ Worker-bee supports multiple LLM backends via model string prefixes:
 | `ollama:` | Local Ollama | `ollama:qwen-64k:latest`, `ollama:qwen3.8:27b` |
 | `openai:` | OpenAI Responses API | `openai:gpt-4o`, `openai:gpt-4o-mini` |
 | `api:` | Anthropic API (direct) | `api:claude-sonnet-4-20250514` |
+| `vertex:` | Anthropic on Vertex AI | `vertex:claude-sonnet-4-20250514` |
 | `claude` | Claude CLI | `claude`, `claude:haiku` |
 | `gemini` | Gemini CLI | `gemini`, `gemini:gemini-2.5-flash` |
 
@@ -183,7 +186,9 @@ Persistent notes (`.worker-bee/notes.jsonl`) survive across sessions. The bee re
 - At least one LLM backend:
   - [Ollama](https://ollama.com/) with a 64K+ context model (e.g. Qwen 3 27B)
   - [OpenAI API key](https://platform.openai.com/) (`pip install openai`)
-  - [Anthropic API key](https://console.anthropic.com/) (`pip install "ftl-worker-bee[api]"`, or `uv pip install -e ".[api]"` from a checkout)
+  - [Anthropic API key](https://console.anthropic.com/) (`pip install "ftl-worker-bee[api]"`
+    for `api:` or `pip install "ftl-worker-bee[vertex]"` for `vertex:`, or
+    `uv pip install -e ".[api]"` / `uv pip install -e ".[vertex]"` from a checkout)
 - A [reasons.db](https://github.com/benthomasson/ftl-reasons) belief database
 - [ftl-reasons](https://github.com/benthomasson/ftl-reasons) (installed automatically)
 

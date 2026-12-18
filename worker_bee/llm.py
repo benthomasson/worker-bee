@@ -1,16 +1,19 @@
 """Shared LLM invocation via CLI subprocesses and API providers.
 
 Supports named models (claude, gemini), Claude submodels via
-'claude:<model>' syntax, ollama models via 'ollama:<model>', OpenAI
-models via 'openai:<model>', and API-based providers via 'api:<model>'
-and 'vertex:<model>'.
+'claude:<model>' syntax, ollama models via 'ollama:<model>',
+and API-based providers via 'api:<model>', 'vertex:<model>', and
+'openai:<model>' (OpenAI Responses API).
 
 CLI-based models pipe prompts to stdin and read responses from stdout.
-Single-shot 'api:'/'vertex:' calls use the LangChain adapters
-(ChatAnthropic, ChatAnthropicVertex) with optional Langfuse tracing,
-'openai:' calls use the OpenAI SDK, and the tool-use chat loop goes
-through the native provider wrappers (_AnthropicProvider,
-_OllamaProvider, _OpenAIProvider).
+One-shot API invocations (_invoke_api, _invoke_openai) go through
+LangChain adapters or the OpenAI SDK, with optional Langfuse tracing.
+
+Multi-turn tool-use conversations use create_provider(), which returns a
+provider with a send() method returning a ChatResponse: _AnthropicProvider
+wraps the raw Anthropic SDK (direct API or Vertex AI), _OpenAIProvider
+wraps the OpenAI Responses API, and _OllamaProvider talks to the Ollama
+HTTP API. Each provider is optional and is only imported when selected.
 
 Cost tracking: CLI models use --output-format json to capture token
 counts and costs. Use get_cost_summary() to retrieve accumulated stats.
@@ -710,6 +713,7 @@ def create_provider(model_string):
 
     Model string formats:
       ollama:<model>  — Local Ollama (e.g. ollama:llama3.1)
+      openai:<model>  — OpenAI Responses API (e.g. openai:gpt-4o)
       api:<model>     — Direct Anthropic API (e.g. api:claude-sonnet-4-20250514)
       <model>         — Vertex AI (default, e.g. claude-sonnet-4-20250514)
     """
@@ -730,15 +734,24 @@ class _AnthropicProvider:
 
     def __init__(self, model, use_vertex=True):
         self.model = model
+        extra = "vertex" if use_vertex else "api"
+        try:
+            if use_vertex:
+                from anthropic import AnthropicVertex
+            else:
+                from anthropic import Anthropic
+        except ImportError as exc:
+            raise ImportError(
+                "anthropic is required for Anthropic SDK providers. "
+                f'Install with: pip install "ftl-worker-bee[{extra}]"'
+            ) from exc
         if use_vertex:
-            from anthropic import AnthropicVertex
             project = os.environ.get("GOOGLE_CLOUD_PROJECT")
             region = os.environ.get("GOOGLE_CLOUD_REGION", "us-east5")
             if not project:
                 raise RuntimeError("Set GOOGLE_CLOUD_PROJECT for Vertex AI models")
             self.client = AnthropicVertex(project_id=project, region=region)
         else:
-            from anthropic import Anthropic
             self.client = Anthropic()
 
     def send(self, messages, system, tools, max_tokens=8096, num_ctx=None, timeout=300):
