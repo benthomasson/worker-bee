@@ -141,11 +141,15 @@ class MetricCollector:
         self._values.setdefault(name, []).append(float(value))
 
     def increment(self, name: str, amount: float = 1.0) -> None:
-        """Add ``amount`` to a running counter metric."""
+        """Add ``amount`` to a running counter metric.
+
+        Each increment is stored as its own sample so that mixing
+        ``increment`` with ``record`` on the same name never rewrites samples
+        that were already recorded.
+        """
         if not isinstance(amount, (int, float)) or isinstance(amount, bool):
             raise TypeError(f"metric {name!r} must be numeric, got {amount!r}")
-        values = self._values.setdefault(name, [0.0])
-        values[0] += float(amount)
+        self._values.setdefault(name, []).append(float(amount))
 
     def record_stats(self, name: str, stats: TimingStats) -> None:
         """Record every latency sample so metrics aggregate across benchmarks."""

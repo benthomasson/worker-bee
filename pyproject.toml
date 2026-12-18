@@ -29,3 +29,6 @@ packages = ["worker_bee"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Make the repository root importable so tests can import shared helpers as
+# `tests.<module>` regardless of pytest's import mode or editable install.
+pythonpath = ["."]
