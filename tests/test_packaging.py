@@ -20,6 +20,20 @@ def test_optional_provider_extras_are_declared_in_project_metadata():
     assert optional["langfuse"] == ["langfuse>=2.0"]
 
 
+def test_test_extra_declares_every_imported_test_dependency():
+    """Test-only imports must be installable from the `test` extra.
+
+    `tests/test_notes_schema.py` validates `NOTE_RECORD_SCHEMA` with the real
+    `jsonschema` implementation.  If it is not a declared test dependency the
+    parity tests would silently disappear on a clean checkout.
+    """
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    test_extra = project["optional-dependencies"]["test"]
+
+    assert any(req.split(">")[0].split("=")[0] == "pytest" for req in test_extra)
+    assert "jsonschema>=4" in test_extra
+
+
 def test_wheel_metadata_contains_provider_extra_requirements(tmp_path, monkeypatch):
     """Exercise setuptools' metadata generation, rather than a checked-in artifact."""
     pytest.importorskip("setuptools")
