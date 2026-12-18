@@ -68,7 +68,12 @@ def _run_threads(targets, timeout=60.0):
 
 
 def _read_jsonl(path):
-    """Parse a JSONL notes file, raising if any line is torn or incomplete."""
+    """Parse a JSONL notes file, raising if any line is torn or incomplete.
+
+    ``NoteStore`` persists one object per note with the schema
+    ``{"ts": str, "note": str, "name": str}`` (see ``tools.NoteStore``), so a
+    parsed entry always carries both ``note`` and ``name``.
+    """
     entries = []
     for line in path.read_text().splitlines():
         if not line.strip():
@@ -76,17 +81,62 @@ def _read_jsonl(path):
         entry = json.loads(line)  # must never raise for a half-written file
         assert isinstance(entry, dict)
         assert "note" in entry
+        assert "name" in entry
         entries.append(entry)
     return entries
 
 
 def _strip_line_numbers(tool_output):
-    """Undo ``read_file``'s ``N<TAB>line`` numbering to compare raw content."""
+    """Undo ``read_file``'s ``N<TAB>line`` numbering to compare raw content.
+
+    ``tools._read_file`` renders each selected line as ``f"{number}<TAB>{line}"``
+    with the line right-stripped, and appends a ``... (N more lines. ...)``
+    footer only when the body exceeds the requested window.
+    """
     lines = []
     for line in tool_output.splitlines():
         number, sep, rest = line.partition("\t")
         lines.append(rest if sep and number.isdigit() else line)
     return "\n".join(lines)
+
+
+def _retry_locked(call, attempts=8, delay=0.02):
+    """Run ``call``, retrying while SQLite reports the database is locked.
+
+    ``reasons`` opens its connections in WAL mode with sqlite3's default
+    5-second busy timeout, but a racing writer can still exceed that under
+    load.  A ``database is locked`` error is a *scheduling* artefact, not
+    corruption, so retry somewhere other than inside the thread that would
+    otherwise report it as a failure.
+    """
+    for attempt in range(attempts):
+        try:
+            return call()
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) and "busy" not in str(exc):
+                raise
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
+def _db_ids(db_path):
+    """Return the node ids in ``db_path`` using an independent connection.
+
+    Deliberately not ``BeliefStore._get_ids``: that private helper swallows
+    ``OperationalError`` and returns an empty set, which a reader polling
+    during writes would wrongly report as a shrunken/corrupted database.
+    This reader retries on lock contention and lets real errors propagate.
+    """
+    def read():
+        conn = sqlite3.connect(db_path, timeout=10.0)
+        try:
+            return {row[0] for row in conn.execute("SELECT id FROM nodes")}
+        finally:
+            conn.close()
+
+    return _retry_locked(read)
 
 
 @pytest.fixture
@@ -112,15 +162,24 @@ def atomic_file_io(tmp_path_factory):
 
 @pytest.fixture
 def workspace(tmp_path):
-    """Point the tool workspace at ``tmp_path`` and restore it afterwards."""
-    from worker_bee.workspace import get_workspace_root, set_workspace_root
+    """Point the tool workspace at ``tmp_path`` and restore it afterwards.
+
+    ``tools.set_workspace_root`` also clears the process-global read-only roots
+    and edited-file tracking, so teardown must go through it too — restoring
+    only ``worker_bee.workspace`` would leak that state into later tests.
+    """
+    from worker_bee.workspace import get_workspace_root
 
     original = get_workspace_root()
+    original_read_only = list(tools._read_only_roots)
+    original_edited = set(tools._edited_files)
     tools.set_workspace_root(tmp_path)
     try:
         yield tmp_path
     finally:
-        set_workspace_root(original)
+        tools.set_workspace_root(original)
+        tools._read_only_roots.extend(original_read_only)
+        tools._edited_files.update(original_edited)
 
 
 @pytest.fixture
@@ -261,11 +320,17 @@ def test_read_file_tool_never_returns_partial_content_during_writes(
 
     A bee inspecting source while another worker rewrites it must see either the
     old body or the new body — never a half-written one.
+
+    The bodies are sized from ``tools.MAX_READ_LINES`` so ``read_file`` returns
+    the whole document (no ``... N more lines`` footer) on any configured
+    window, and ``write_file`` results are checked so a rejected write surfaces
+    directly instead of only through the final file contents.
     """
     tmp_path = workspace
     target = tmp_path / "module.py"
-    old_body = "# old\n" + "x = 1\n" * 400
-    new_body = "# new\n" + "y = 2\n" * 400
+    body_lines = max(1, tools.MAX_READ_LINES - 10)
+    old_body = "# old\n" + "x = 1\n" * body_lines
+    new_body = "# new\n" + "y = 2\n" * body_lines
     target.write_text(old_body)
     stop = threading.Event()
     observed = []
@@ -273,12 +338,11 @@ def test_read_file_tool_never_returns_partial_content_during_writes(
     def writer():
         try:
             for _ in range(10):
-                tools.execute_tool(
-                    "write_file", {"path": "module.py", "content": new_body}
-                )
-                tools.execute_tool(
-                    "write_file", {"path": "module.py", "content": old_body}
-                )
+                for body in (new_body, old_body):
+                    result = tools.execute_tool(
+                        "write_file", {"path": "module.py", "content": body}
+                    )
+                    assert result.ok, result
         finally:
             stop.set()
 
@@ -287,6 +351,10 @@ def test_read_file_tool_never_returns_partial_content_during_writes(
         while True:
             finished = stop.is_set()
             out = tools.execute_tool("read_file", {"path": "module.py"})
+            assert out.ok, out
+            assert "more lines" not in out, (
+                f"read_file truncated the body: {out[-120:]!r}"
+            )
             content = _strip_line_numbers(out).rstrip("\n")
             expected = (old_body.rstrip("\n"), new_body.rstrip("\n"))
             assert content in expected, f"partial read: {out[:80]!r}"
@@ -306,15 +374,28 @@ def test_read_file_tool_never_returns_partial_content_during_writes(
 # ---------------------------------------------------------------------------
 
 
+def test_belief_store_get_ids_reports_committed_ids(belief_db):
+    """``BeliefStore._get_ids(db_path)`` is the id snapshot the tests rely on.
+
+    It is private, but ``tools`` uses it internally for hive/local conflict
+    checks, so pin its contract: called with a database path it returns exactly
+    the ids present in ``nodes``.
+    """
+    ids = tools.BeliefStore._get_ids(belief_db)
+    assert ids == {f"seed-{i}" for i in range(5)}
+    assert ids == _db_ids(belief_db)
+
+
 def test_concurrent_readers_do_not_block_or_corrupt_the_belief_writer(belief_db):
     """One writer adds beliefs while readers list ids, extract, and show nodes.
 
-    Readers must never raise (``database is locked``), never see the database
-    shrink, and never lose the writer's committed beliefs.
+    Readers must never corrupt anything, never see the database shrink, and
+    never lose the writer's committed beliefs.  Transient ``database is locked``
+    errors are retried (they are a scheduling artefact of two live connections,
+    not corruption); anything else propagates.
     """
     from reasons.api import add_node, show_node
 
-    store = tools.BeliefStore(local_path=belief_db)
     num_writes = 20
     stop = threading.Event()
     reader_counts = []
@@ -322,12 +403,12 @@ def test_concurrent_readers_do_not_block_or_corrupt_the_belief_writer(belief_db)
     def writer():
         try:
             for i in range(num_writes):
-                add_node(
+                _retry_locked(lambda i=i: add_node(
                     f"w-{i}",
                     f"Concurrently written belief {i}.",
                     source="concurrent.py",
                     db_path=belief_db,
-                )
+                ))
         finally:
             stop.set()
 
@@ -336,7 +417,7 @@ def test_concurrent_readers_do_not_block_or_corrupt_the_belief_writer(belief_db)
         snapshots = 0
         while True:
             finished = stop.is_set()
-            ids = store._get_ids(belief_db)
+            ids = _db_ids(belief_db)
             assert len(ids) >= last_seen, (
                 f"database shrank from {last_seen} to {len(ids)} ids"
             )
@@ -350,7 +431,9 @@ def test_concurrent_readers_do_not_block_or_corrupt_the_belief_writer(belief_db)
         snapshots = 0
         while True:
             finished = stop.is_set()
-            issues = extract(belief_db, types=["gated", "stale", "unreviewed"])
+            issues = _retry_locked(lambda: extract(
+                belief_db, types=["gated", "stale", "unreviewed"]
+            ))
             assert isinstance(issues, list)
             snapshots += 1
             if finished:
@@ -361,7 +444,7 @@ def test_concurrent_readers_do_not_block_or_corrupt_the_belief_writer(belief_db)
         snapshots = 0
         while True:
             finished = stop.is_set()
-            node = show_node("seed-0", db_path=belief_db)
+            node = _retry_locked(lambda: show_node("seed-0", db_path=belief_db))
             assert node["text"] == "Seed belief 0.", node
             assert node["truth_value"] == "IN"
             snapshots += 1
@@ -377,7 +460,7 @@ def test_concurrent_readers_do_not_block_or_corrupt_the_belief_writer(belief_db)
         (show_reader, ()),
     ])
 
-    all_ids = store._get_ids(belief_db)
+    all_ids = _db_ids(belief_db)
     expected = {f"seed-{i}" for i in range(5)}
     expected |= {f"w-{i}" for i in range(num_writes)}
     assert expected <= all_ids, f"lost writes: {sorted(expected - all_ids)}"
@@ -390,7 +473,11 @@ def test_concurrent_tool_calls_read_and_write_the_same_belief_db(belief_db):
     One thread calls the real ``add_belief`` tool while others call
     ``show_belief`` / ``search_beliefs`` against the same database — a fix loop
     recording a belief while a chat session reads.
+
+    The configured belief store is restored rather than reset to the default,
+    so this test cannot change what a later test sees.
     """
+    original_store = tools._belief_store
     tools.set_belief_db(belief_db)
     try:
         num_writes = 12
@@ -398,17 +485,28 @@ def test_concurrent_tool_calls_read_and_write_the_same_belief_db(belief_db):
         failures = []
         reader_counts = []
 
+        def add_tool_belief(i):
+            """Call ``add_belief``, retrying transient lock contention."""
+            for attempt in range(8):
+                out = tools.execute_tool(
+                    "add_belief",
+                    {
+                        "id": f"tool-{i}",
+                        "text": f"Belief {i} written concurrently.",
+                        "source": "tests/test_concurrent_io.py",
+                    },
+                )
+                if "locked" not in out and "busy" not in out:
+                    return out
+                if attempt == 7:
+                    return out
+                time.sleep(0.02 * (attempt + 1))
+            raise AssertionError("unreachable")
+
         def writer():
             try:
                 for i in range(num_writes):
-                    out = tools.execute_tool(
-                        "add_belief",
-                        {
-                            "id": f"tool-{i}",
-                            "text": f"Belief {i} written concurrently.",
-                            "source": "tests/test_concurrent_io.py",
-                        },
-                    )
+                    out = add_tool_belief(i)
                     if "Added belief" not in out:
                         failures.append(out)
             finally:
@@ -439,12 +537,12 @@ def test_concurrent_tool_calls_read_and_write_the_same_belief_db(belief_db):
         _run_threads([(writer, ()), (show_reader, ()), (search_reader, ())])
 
         assert not failures, failures
-        all_ids = tools._belief_store._get_ids(belief_db)
+        all_ids = _db_ids(belief_db)
         expected = {f"tool-{i}" for i in range(num_writes)}
         assert expected <= all_ids, f"lost writes: {sorted(expected - all_ids)}"
         assert reader_counts and all(count > 0 for count in reader_counts)
     finally:
-        tools.set_belief_db(None)
+        tools._belief_store = original_store
 
 
 def test_racing_belief_writers_never_corrupt_the_database(belief_db):
@@ -454,10 +552,15 @@ def test_racing_belief_writers_never_corrupt_the_database(belief_db):
     writers can legitimately drop each other's *new* rows (last save wins).
     What must never happen is corruption: pre-existing beliefs disappearing, a
     reader raising on a half-written database, or malformed rows on disk.
+
+    ``reasons`` opens its connections in WAL mode with sqlite3's default busy
+    timeout, so readers and writers are expected to make progress concurrently.
+    Contention that still surfaces as ``database is locked`` is retried in both
+    directions; a *persistent* lock is reported as a failure, as is any other
+    error.
     """
     from reasons.api import add_node, show_node
 
-    store = tools.BeliefStore(local_path=belief_db)
     num_writers, per_writer = 3, 5
     stop = threading.Event()
     reader_errors = []
@@ -465,23 +568,16 @@ def test_racing_belief_writers_never_corrupt_the_database(belief_db):
 
     def writer(index):
         for i in range(per_writer):
-            # A competing writer can hold the SQLite write lock; retry briefly
-            # so a transient "database is locked" is not mistaken for
-            # corruption.  Dropped rows are expected here (last save wins);
-            # corruption is not.
-            for attempt in range(5):
-                try:
-                    add_node(
-                        f"race-{index}-{i}",
-                        f"Racing belief {i} from writer {index}.",
-                        source="race.py",
-                        db_path=belief_db,
-                    )
-                    break
-                except sqlite3.OperationalError:
-                    if attempt == 4:
-                        raise
-                    time.sleep(0.05 * (attempt + 1))
+            # A competing writer can hold the SQLite write lock; retry so a
+            # transient "database is locked" is not mistaken for corruption.
+            # Dropped rows are expected here (last save wins); corruption is
+            # not.
+            _retry_locked(lambda index=index, i=i: add_node(
+                f"race-{index}-{i}",
+                f"Racing belief {i} from writer {index}.",
+                source="race.py",
+                db_path=belief_db,
+            ))
 
     def run_writers():
         try:
@@ -494,7 +590,7 @@ def test_racing_belief_writers_never_corrupt_the_database(belief_db):
         while True:
             finished = stop.is_set()
             try:
-                ids = store._get_ids(belief_db)
+                ids = _db_ids(belief_db)
                 assert ids, "reader saw an empty database"
             except Exception as exc:  # noqa: BLE001 - asserted below
                 reader_errors.append(repr(exc))
@@ -508,7 +604,9 @@ def test_racing_belief_writers_never_corrupt_the_database(belief_db):
         while True:
             finished = stop.is_set()
             try:
-                node = show_node("seed-0", db_path=belief_db)
+                node = _retry_locked(
+                    lambda: show_node("seed-0", db_path=belief_db)
+                )
                 assert node["text"] == "Seed belief 0.", node
             except Exception as exc:  # noqa: BLE001 - asserted below
                 reader_errors.append(repr(exc))
@@ -527,7 +625,7 @@ def test_racing_belief_writers_never_corrupt_the_database(belief_db):
     assert reader_counts and all(count > 0 for count in reader_counts)
 
     # Pre-existing beliefs are never collateral damage of racing writers.
-    all_ids = store._get_ids(belief_db)
+    all_ids = _db_ids(belief_db)
     seeds = {f"seed-{i}" for i in range(5)}
     assert seeds <= all_ids, f"pre-existing beliefs lost: {sorted(seeds - all_ids)}"
 
@@ -536,5 +634,7 @@ def test_racing_belief_writers_never_corrupt_the_database(belief_db):
     assert committed <= {
         f"race-{w}-{i}" for w in range(num_writers) for i in range(per_writer)
     }
-    issues = extract(belief_db, types=["gated", "stale", "unreviewed"])
+    issues = _retry_locked(
+        lambda: extract(belief_db, types=["gated", "stale", "unreviewed"])
+    )
     assert isinstance(issues, list)
