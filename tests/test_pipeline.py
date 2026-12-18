@@ -1,4 +1,9 @@
-"""Tests for run_pipeline wiring (dispatch_batch default + order)."""
+"""Tests for run_pipeline wiring.
+
+Covers the dispatch_batch default and ordering, progress/resume checkpointing,
+dry-run behaviour, rate-limit clearing, prompt-build and dispatch failure
+isolation, and progress-file validation.
+"""
 
 from unittest.mock import patch
 
@@ -17,11 +22,20 @@ ISSUES = [
 
 @pytest.fixture(autouse=True)
 def _provide_synthetic_database():
-    """Give legacy wiring tests a real database with accepted synthetic nodes."""
+    """Give legacy wiring tests a real database with accepted synthetic nodes.
+
+    Calls that do not pass a temporary progress path leave the default
+    checkpoint and lock files next to ``brain.db``, so clean those up too.
+    """
     import sqlite3
     from pathlib import Path
 
     db_path = Path("brain.db")
+    artifacts = [
+        db_path,
+        Path(f"{db_path}.progress.json"),
+        Path(f".{db_path.name}.progress.json.lock"),
+    ]
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS nodes "
@@ -34,7 +48,8 @@ def _provide_synthetic_database():
             [(issue["belief_id"],) for issue in ISSUES],
         )
     yield
-    db_path.unlink(missing_ok=True)
+    for artifact in artifacts:
+        artifact.unlink(missing_ok=True)
 
 
 def _create_tmp_db(tmp_path):
@@ -514,28 +529,80 @@ def test_dispatch_isolated_redispatch_when_batch_returns_short_results():
     assert [response.error for _, response in results] == [None, None, None]
 
 
-def test_run_pipeline_reports_all_issues_when_every_dispatch_fails():
+def test_dispatch_isolated_recovers_when_single_item_dispatch_returns_nothing():
+    from worker_bee.pipeline import _dispatch_isolated
+
+    def fake_batch(prompts, **kwargs):
+        if len(prompts) > 1:
+            raise RuntimeError("batch boom")
+        (issue, _), = prompts
+        if issue["belief_id"] == "b-two":
+            # A dispatcher that swallows the item: the wrapper must still
+            # produce one result per prompt so callers can index by position.
+            return []
+        return [(issue, _ok_response(issue["belief_id"]))]
+
+    prompts = [(issue, f"prompt for {issue['belief_id']}") for issue in ISSUES]
+    with patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch):
+        results = _dispatch_isolated(prompts, model="test", max_workers=1)
+
+    assert [issue["belief_id"] for issue, _ in results] == ["b-one", "b-two", "b-three"]
+    assert results[0][1].error is None
+    assert "dispatch returned no result" in results[1][1].error
+    assert results[2][1].error is None
+
+
+def test_run_pipeline_checkpoint_survives_dispatch_returning_no_result(tmp_path):
+    def fake_batch(prompts, **kwargs):
+        (issue, _), = prompts
+        if issue["belief_id"] == "b-two":
+            return []
+        return [(issue, _ok_response(issue["belief_id"]))]
+
+    with (
+        patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.filter_acceptance_gates", side_effect=lambda _db, issues, **kwargs: issues),
+        patch("worker_bee.pipeline.build_prompt", side_effect=lambda issue: f"prompt for {issue['belief_id']}"),
+        patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch),
+    ):
+        results = run_pipeline(
+            "brain.db", model="test", progress_file=tmp_path / "progress.json"
+        )
+
+    assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
+    assert results[0]["response"].error is None
+    assert "dispatch returned no result" in results[1]["response"].error
+    assert results[2]["response"].error is None
+
+
+def test_run_pipeline_reports_all_issues_when_every_dispatch_fails(tmp_path):
     def fake_batch(prompts, **kwargs):
         raise RuntimeError("provider down")
 
     with (
         patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.filter_acceptance_gates", side_effect=lambda _db, issues, **kwargs: issues),
         patch("worker_bee.pipeline.build_prompt", side_effect=lambda issue: f"prompt for {issue['belief_id']}"),
         patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch),
     ):
-        results = run_pipeline("brain.db", model="test")
+        results = run_pipeline(
+            "brain.db", model="test", progress_file=tmp_path / "progress.json"
+        )
 
     assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
     assert all("provider down" in r["response"].error for r in results)
 
 
-def test_run_pipeline_returns_error_results_when_every_prompt_fails():
+def test_run_pipeline_returns_error_results_when_every_prompt_fails(tmp_path):
     with (
         patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.filter_acceptance_gates", side_effect=lambda _db, issues, **kwargs: issues),
         patch("worker_bee.pipeline.build_prompt", side_effect=OSError("source exploded")),
         patch("worker_bee.pipeline.dispatch_batch") as dispatch,
     ):
-        results = run_pipeline("brain.db", model="test")
+        results = run_pipeline(
+            "brain.db", model="test", progress_file=tmp_path / "progress.json"
+        )
 
     assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
     assert all("source exploded" in r["response"].error for r in results)

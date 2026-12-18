@@ -149,8 +149,8 @@ def _run_pipeline(
                 issue.get("type"), issue.get("belief_id"), type(exc).__name__, exc,
             )
             print(
-                f"\nPrompt build failed: [{issue['type']}] {issue['belief_id']}: "
-                f"{type(exc).__name__}: {exc}",
+                f"\nPrompt build failed: [{issue.get('type')}] "
+                f"{issue.get('belief_id')}: {type(exc).__name__}: {exc}",
                 file=sys.stderr,
             )
             failures[_issue_key(issue)] = _failure_result(issue, model, exc)
@@ -294,6 +294,14 @@ def _dispatch_isolated(
     custom dispatcher or an out-of-memory thread pool) and one that returns
     fewer results than it was given, so one bad item cannot terminate the whole
     run or silently drop the others.
+
+    The returned list always has one entry per prompt, in input order.  Recovery
+    dispatches one item at a time (``max_workers=1``), so a batch-level failure
+    costs one extra model interaction per prompt; failures that
+    ``dispatch_batch`` already reports as error responses are cheaper because
+    they do not trigger recovery.  Per-item recovery failures are logged at
+    debug level here, because the caller reports the resulting error responses
+    once each at error level.
     """
     try:
         responses = dispatch_batch(prompts, model=model, max_workers=max_workers)
@@ -319,13 +327,26 @@ def _dispatch_isolated(
     # returned prefix still needs a (possibly isolated) dispatch attempt.
     for item in prompts[len(results):]:
         try:
-            results.extend(dispatch_batch([item], model=model, max_workers=1))
+            recovered = dispatch_batch([item], model=model, max_workers=1)
         except Exception as exc:
-            logger.error(
-                "pipeline dispatch failed: [%s] %s: %s: %s",
+            logger.debug(
+                "pipeline per-item dispatch failed: [%s] %s: %s: %s",
                 item[0].get("type"), item[0].get("belief_id"), type(exc).__name__, exc,
             )
             results.append(_error_dispatch_result(item, model, exc))
+            continue
+        # A dispatcher that returns nothing for a single prompt must not shrink
+        # the result list: the caller indexes by position and would fail.
+        if not recovered:
+            logger.debug(
+                "pipeline per-item dispatch returned no result: [%s] %s",
+                item[0].get("type"), item[0].get("belief_id"),
+            )
+            results.append(_error_dispatch_result(
+                item, model, RuntimeError("dispatch returned no result"),
+            ))
+            continue
+        results.append(recovered[0])
     return results
 
 

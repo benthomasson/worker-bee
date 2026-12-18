@@ -348,6 +348,38 @@ def test_run_pipeline_logs_dispatch_failure(tmp_path, monkeypatch):
     assert "RuntimeError: nope" in written
 
 
+def test_run_pipeline_logs_raising_dispatch_failure_once(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from worker_bee import pipeline
+
+    def boom(prompts, **_kwargs):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(pipeline, "extract", lambda *_args, **_kwargs: [dict(ISSUE)])
+    monkeypatch.setattr(
+        pipeline, "filter_acceptance_gates", lambda *_args, **_kwargs: [dict(ISSUE)]
+    )
+    monkeypatch.setattr(pipeline, "build_prompt", lambda *_args, **_kwargs: "a prompt")
+    monkeypatch.setattr(pipeline, "dispatch_batch", boom)
+    caplog.set_level(logging.INFO, logger="worker_bee.pipeline")
+
+    pipeline.run_pipeline(
+        str(tmp_path / "brain.db"), model="fake:model",
+        progress_file=tmp_path / "progress.json",
+    )
+
+    # The per-item fallback must not log the same failure twice: the caller's
+    # loop is the single operator-facing report for a failed item.
+    failures = [
+        record for record in caplog.records
+        if record.name == "worker_bee.pipeline"
+        and "pipeline dispatch failed" in record.getMessage()
+    ]
+    assert len(failures) == 1
+    assert "provider down" in failures[0].getMessage()
+
+
 def test_execute_tool_logs_call_and_failure(tmp_path):
     import io
 
