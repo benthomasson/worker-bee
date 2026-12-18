@@ -12,9 +12,32 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-# Tables worker-bee queries directly: the extractor reads nodes, justifications
-# and nogoods, while the tracer and reviewer read nodes.
-_REQUIRED_TABLES = ("nodes", "justifications", "nogoods")
+from worker_bee.diagnostics import get_logger
+
+logger = get_logger(__name__)
+
+# Tables and columns worker-bee queries directly: the extractor reads nodes,
+# justifications and nogoods, while the tracer, reviewer and verifier read
+# nodes and the verifier's gated scan reads justifications.
+#
+# Columns matter, not just table names: ``reasons.storage.Storage`` runs
+# ``CREATE TABLE IF NOT EXISTS`` plus a bounded set of column migrations, so a
+# table created by an older writer can survive provisioning while still
+# missing a column that worker-bee selects.
+_REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
+    "nodes": (
+        "id",
+        "text",
+        "truth_value",
+        "source",
+        "source_hash",
+        "created_at",
+        "reviewed_at",
+        "verified_at",
+    ),
+    "justifications": ("node_id", "antecedents_json"),
+    "nogoods": ("id", "nodes_json"),
+}
 
 
 def ensure_schema(db_path: str | Path) -> None:
@@ -38,24 +61,59 @@ def ensure_schema(db_path: str | Path) -> None:
 
     from reasons.storage import Storage
 
-    Storage(path).close()
+    logger.debug("schema: provisioning %s", path)
+    Storage(str(path)).close()
+
+    # Storage cannot repair every pre-existing table, so re-check instead of
+    # assuming the database is now usable.  The read-then-write above is a
+    # benign race: Storage only issues idempotent ``IF NOT EXISTS`` DDL, and a
+    # concurrent provisioner reaches the same result.
+    remaining = _missing_schema(path)
+    if remaining:
+        logger.warning(
+            "schema: %s is still missing %s after provisioning; queries may fail",
+            path,
+            ", ".join(remaining),
+        )
 
 
 def _has_required_tables(db_path: Path) -> bool:
-    """Return whether every table worker-bee queries already exists."""
+    """Return whether every table and column worker-bee queries already exists."""
+    return not _missing_schema(db_path)
+
+
+def _missing_schema(db_path: Path) -> list[str]:
+    """List the tables and columns worker-bee needs that *db_path* lacks.
+
+    An empty list means the schema is provisioned.  A bare table name means the
+    table is absent, while ``Table.column`` names a column that queries select
+    but the table does not have.  The connection is read-only, so this never
+    modifies the database.
+    """
     if not db_path.is_file():
-        return False
+        return ["<missing database file>"]
     try:
         conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return False
+    except sqlite3.Error as exc:
+        logger.debug("schema: cannot open %s read-only: %s", db_path, exc)
+        return ["<unreadable database>"]
     try:
-        tables = {
-            row[0]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-        }
-    except sqlite3.Error:
-        return False
+        missing: list[str] = []
+        for table, columns in _REQUIRED_COLUMNS.items():
+            try:
+                present = {
+                    row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')
+                }
+            except sqlite3.Error as exc:
+                logger.debug("schema: cannot inspect %s in %s: %s", table, db_path, exc)
+                missing.append(table)
+                continue
+            if not present:
+                missing.append(table)
+                continue
+            missing.extend(
+                f"{table}.{column}" for column in columns if column not in present
+            )
+        return missing
     finally:
         conn.close()
-    return set(_REQUIRED_TABLES) <= tables

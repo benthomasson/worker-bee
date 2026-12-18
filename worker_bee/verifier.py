@@ -11,6 +11,7 @@ from pathlib import Path
 
 from worker_bee.tracer import trace_belief
 from worker_bee.diagnostics import get_logger
+from worker_bee.schema import ensure_schema
 
 logger = get_logger(__name__)
 
@@ -162,8 +163,15 @@ def verify_unverified(
 
     Verification is evidence-only by default. Set ``retract_inaccurate`` to
     enforce a negative verdict by retracting the belief.
+
+    An existing but unprovisioned database is bootstrapped first via
+    :func:`worker_bee.schema.ensure_schema`, so an empty ``brain.db`` is not a
+    hard failure.
     """
     db_path = Path(db_path)
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Database not found: {db_path}")
+    ensure_schema(db_path)
     belief_ids = _find_unverified_gated(str(db_path))
 
     if limit is not None:

@@ -108,6 +108,34 @@ def test_review_dry_run(reasons_db, capsys):
     assert "hello-returns-world" in captured.out
 
 
+def test_review_bootstraps_uninitialized_db(tmp_path):
+    """Reviewing an empty brain.db provisions the schema instead of failing."""
+    from worker_bee.reviewer import review_unreviewed
+
+    db_path = tmp_path / "reasons.db"
+    db_path.touch()
+
+    assert review_unreviewed(db_path, dry_run=True) == []
+
+    conn = sqlite3.connect(str(db_path))
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    conn.close()
+    assert "nodes" in tables
+
+
+def test_review_missing_db_fails_fast(tmp_path):
+    """A mistyped path must not silently become a new empty database."""
+    from worker_bee.reviewer import review_unreviewed
+
+    db_path = tmp_path / "nonexistent.db"
+    with pytest.raises(FileNotFoundError):
+        review_unreviewed(db_path, dry_run=True)
+    assert not db_path.exists()
+
+
 def test_update_db_sets_reviewed_at(reasons_db):
     from worker_bee.reviewer import _update_db, ReviewResult
 

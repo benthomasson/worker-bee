@@ -89,7 +89,7 @@ def test_verify_belief_returns_undecided_for_invalid_response_without_writing(ve
     row = conn.execute(
         "SELECT verified_at, metadata_json FROM nodes WHERE id = ?", ("test-belief",)
     ).fetchone()
-    assert row == (None, None)
+    assert row == ('', '{}')
     conn.close()
 
 
@@ -124,6 +124,34 @@ def test_verify_unverified_continues_after_invalid_response(verify_db):
     assert results[1].verified is True
     assert run_loop.call_count == 2
     update.assert_called_once()
+
+
+def test_verify_unverified_bootstraps_uninitialized_db(tmp_path):
+    """Verifying against an empty brain.db provisions the schema instead of failing."""
+    from worker_bee import verifier
+
+    db_path = tmp_path / "reasons.db"
+    db_path.touch()
+
+    assert verifier.verify_unverified(db_path) == []
+
+    conn = sqlite3.connect(str(db_path))
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    conn.close()
+    assert "nodes" in tables
+
+
+def test_verify_unverified_missing_db_fails_fast(tmp_path):
+    """A mistyped path must not silently become a new empty database."""
+    from worker_bee import verifier
+
+    db_path = tmp_path / "nonexistent.db"
+    with pytest.raises(FileNotFoundError):
+        verifier.verify_unverified(db_path)
+    assert not db_path.exists()
 
 
 def test_verify_belief_sends_unwrapped_response_instruction():

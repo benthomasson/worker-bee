@@ -1,6 +1,11 @@
 from pathlib import Path
 
-import tomllib
+import pytest
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 
 ROOT = Path(__file__).parents[1]
@@ -17,6 +22,7 @@ def test_optional_provider_extras_are_declared_in_project_metadata():
 
 def test_wheel_metadata_contains_provider_extra_requirements(tmp_path, monkeypatch):
     """Exercise setuptools' metadata generation, rather than a checked-in artifact."""
+    pytest.importorskip("setuptools")
     import setuptools.build_meta as build_meta
 
     monkeypatch.chdir(ROOT)

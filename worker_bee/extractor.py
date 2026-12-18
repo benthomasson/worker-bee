@@ -16,6 +16,16 @@ logger = get_logger(__name__)
 def extract(db_path: str | Path, *, types: list[str] | None = None) -> list[dict]:
     """Query reasons.db for actionable issues.
 
+    ``types`` narrows the scan to the named issue kinds; when it is ``None`` (or
+    empty) every kind is collected: ``gated``, ``contradiction``, ``stale`` and
+    ``unreviewed``.
+
+    The database must already exist: a missing ``db_path`` raises
+    ``FileNotFoundError`` rather than creating a new store.  An existing but
+    unprovisioned database is bootstrapped first via
+    :func:`worker_bee.schema.ensure_schema`, which may create or migrate the
+    ftl-reasons schema.
+
     Returns a list of issue dicts, each with: id, type, belief_id,
     belief_text, source_files, description.
     """

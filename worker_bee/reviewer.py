@@ -11,6 +11,7 @@ from pathlib import Path
 
 from worker_bee.dispatcher import dispatch
 from worker_bee.diagnostics import get_logger
+from worker_bee.schema import ensure_schema
 
 logger = get_logger(__name__)
 
@@ -85,9 +86,16 @@ def review_unreviewed(
 ) -> list[ReviewResult]:
     """Review unreviewed beliefs against their source documents.
 
+    An existing but unprovisioned database is bootstrapped first via
+    :func:`worker_bee.schema.ensure_schema`, so an empty ``brain.db`` is not a
+    hard failure.
+
     Returns a list of ReviewResult for each belief reviewed.
     """
     db_path = Path(db_path)
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Database not found: {db_path}")
+    ensure_schema(db_path)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
 

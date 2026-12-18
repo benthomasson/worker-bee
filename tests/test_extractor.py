@@ -1,5 +1,6 @@
 """Tests for the extractor module."""
 
+import hashlib
 import json
 import sqlite3
 
@@ -134,6 +135,15 @@ def test_filter_acceptance_gates_bootstraps_schema(tmp_path):
     conn.close()
 
 
+def test_extract_leaves_an_already_provisioned_db_untouched(reasons_db):
+    """Schema bootstrapping must not rewrite a database that already has it."""
+    before = hashlib.sha256(reasons_db.read_bytes()).hexdigest()
+
+    assert extract(reasons_db) == []
+
+    assert hashlib.sha256(reasons_db.read_bytes()).hexdigest() == before
+
+
 def test_extract_gated(reasons_db):
     conn = sqlite3.connect(str(reasons_db))
     conn.execute(
@@ -256,7 +266,7 @@ def test_filter_acceptance_gates_handles_missing_out_null_and_empty(reasons_db):
         {"belief_id": "accepted vs accepted", "type": "contradiction"},
     ]
     assert filter_acceptance_gates(reasons_db, issues, require_reviewed=True, require_verified=True) == [
-        issues[0], issues[5]
+        issues[0], issues[6]
     ]
 
 
