@@ -51,7 +51,13 @@ def ensure_schema(db_path: str | Path) -> None:
 
     The check opens the database read-only, so an already provisioned database
     is never modified by a reader.  A missing file is an error rather than a new
-    database, so a mistyped path cannot silently acquire an empty store.
+    database, so a mistyped path cannot silently acquire an empty store.  A file
+    that is not a SQLite database is logged and left untouched rather than
+    raising out of a read path.
+
+    The function is idempotent and cheap once the schema exists, so callers that
+    run it per belief (the tracer inside a verify loop, for example) only pay for
+    one read-only ``PRAGMA`` pass per call.
     """
     path = Path(db_path)
     if _has_required_tables(path):
@@ -62,7 +68,17 @@ def ensure_schema(db_path: str | Path) -> None:
     from reasons.storage import Storage
 
     logger.debug("schema: provisioning %s", path)
-    Storage(str(path)).close()
+    try:
+        storage = Storage(str(path))
+    except sqlite3.Error as exc:
+        # A file that is not a SQLite database reaches this branch: the
+        # read-only check reports every table as missing, and Storage fails
+        # when it runs its DDL.  Report it instead of raising from a reader.
+        logger.warning("schema: cannot provision %s: %s", path, exc)
+        return
+    close = getattr(storage, "close", None)
+    if callable(close):
+        close()
 
     # Storage cannot repair every pre-existing table, so re-check instead of
     # assuming the database is now usable.  The read-then-write above is a
@@ -89,6 +105,11 @@ def _missing_schema(db_path: Path) -> list[str]:
     table is absent, while ``Table.column`` names a column that queries select
     but the table does not have.  The connection is read-only, so this never
     modifies the database.
+
+    Two sentinel entries stand in for a schema that cannot be inspected at all:
+    ``<missing database file>`` when *db_path* does not exist, and
+    ``<unreadable database>`` when the file cannot be opened read-only (such as
+    a permission error or a file that is not a SQLite database).
     """
     if not db_path.is_file():
         return ["<missing database file>"]

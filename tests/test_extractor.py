@@ -135,6 +135,17 @@ def test_filter_acceptance_gates_bootstraps_schema(tmp_path):
     conn.close()
 
 
+def test_filter_acceptance_gates_skips_provisioning_for_an_empty_issue_list(tmp_path):
+    """Gating nothing must not mutate the database."""
+    db_path = tmp_path / "reasons.db"
+    db_path.touch()
+    before = hashlib.sha256(db_path.read_bytes()).hexdigest()
+
+    assert filter_acceptance_gates(db_path, []) == []
+
+    assert hashlib.sha256(db_path.read_bytes()).hexdigest() == before
+
+
 def test_extract_leaves_an_already_provisioned_db_untouched(reasons_db):
     """Schema bootstrapping must not rewrite a database that already has it."""
     before = hashlib.sha256(reasons_db.read_bytes()).hexdigest()

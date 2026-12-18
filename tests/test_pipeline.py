@@ -2,10 +2,8 @@
 
 from unittest.mock import patch
 
-import pytest
-
 from worker_bee.dispatcher import Response, dispatch_batch
-from worker_bee.pipeline import run_pipeline
+from worker_bee.pipeline import _run_pipeline, run_pipeline
 
 
 ISSUES = [
@@ -13,28 +11,6 @@ ISSUES = [
     {"type": "gated", "belief_id": "b-two", "source": "docs/two.md"},
     {"type": "gated", "belief_id": "b-three", "source": "docs/three.md"},
 ]
-
-
-@pytest.fixture(autouse=True)
-def _provide_synthetic_database():
-    """Give legacy wiring tests a real database with accepted synthetic nodes."""
-    import sqlite3
-    from pathlib import Path
-
-    db_path = Path("brain.db")
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS nodes "
-            "(id TEXT, truth_value TEXT, reviewed_at TEXT, verified_at TEXT)"
-        )
-        conn.execute("DELETE FROM nodes")
-        conn.executemany(
-            "INSERT INTO nodes VALUES (?, 'IN', '2026-01-01T00:00:00+00:00', "
-            "'2026-01-02T00:00:00+00:00')",
-            [(issue["belief_id"],) for issue in ISSUES],
-        )
-    yield
-    db_path.unlink(missing_ok=True)
 
 
 def _create_tmp_db(tmp_path):
@@ -64,17 +40,33 @@ def test_run_pipeline_uses_dispatch_batch_and_preserves_order(tmp_path):
         # dispatch_batch returns (issue, response) pairs in input order
         return [(issue, _ok_response(issue["belief_id"])) for issue, _ in prompts]
 
+    db = _create_tmp_db(tmp_path)
     with (
         patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
-        patch("worker_bee.pipeline.build_prompt", side_effect=lambda issue: f"prompt for {issue['belief_id']}"),
+        patch(
+            "worker_bee.pipeline.build_prompt",
+            side_effect=lambda issue: f"prompt for {issue['belief_id']}",
+        ),
         patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch) as mock_batch,
     ):
-        db = _create_tmp_db(tmp_path)
-        results = run_pipeline(db, model="test")
+        # Call the internal helper without a checkpoint so the whole batch goes
+        # through a single dispatch_batch call; run_pipeline() always installs a
+        # progress file and therefore dispatches item by item.
+        results = _run_pipeline(
+            db,
+            model="test",
+            dry_run=False,
+            max_workers=1,
+            progress_file=None,
+            resume=False,
+            require_reviewed=True,
+            require_verified=True,
+        )
 
-    assert mock_batch.call_count >= 1
+    assert mock_batch.call_count == 1
     _, batch_kwargs = mock_batch.call_args
     assert batch_kwargs.get("model") == "test"
+    assert batch_kwargs.get("max_workers") == 1
     assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
     assert [r["response"].text for r in results] == [
         "answer for b-one",
@@ -170,13 +162,13 @@ def test_run_pipeline_keeps_failed_items_with_error(tmp_path):
     assert results[1]["response"].error == "RuntimeError: nope"
 
 
-def test_run_pipeline_dry_run_does_not_dispatch():
+def test_run_pipeline_dry_run_does_not_dispatch(tmp_path):
     with (
         patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
         patch("worker_bee.pipeline.build_prompt", side_effect=lambda issue: f"prompt for {issue['belief_id']}"),
         patch("worker_bee.pipeline.dispatch_batch") as mock_batch,
     ):
-        results = run_pipeline("brain.db", dry_run=True)
+        results = run_pipeline(_create_tmp_db(tmp_path), dry_run=True)
 
     mock_batch.assert_not_called()
     assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
@@ -184,12 +176,12 @@ def test_run_pipeline_dry_run_does_not_dispatch():
     assert all(r["prompt"] == f"prompt for {r['issue']['belief_id']}" for r in results)
 
 
-def test_pipeline_clears_invocation_rate_limit():
+def test_pipeline_clears_invocation_rate_limit(tmp_path):
     with (
         patch("worker_bee.pipeline.extract", return_value=[]),
         patch("worker_bee.pipeline.configure_rate_limit") as configure,
     ):
-        run_pipeline("brain.db", model="test", requests_per_second=2)
+        run_pipeline(_create_tmp_db(tmp_path), model="test", requests_per_second=2)
 
     assert [call.args for call in configure.call_args_list] == [
         ("test", 2),
@@ -197,13 +189,13 @@ def test_pipeline_clears_invocation_rate_limit():
     ]
 
 
-def test_pipeline_clears_invocation_rate_limit_on_failure():
+def test_pipeline_clears_invocation_rate_limit_on_failure(tmp_path):
     with (
         patch("worker_bee.pipeline.extract", side_effect=RuntimeError("broken")),
         patch("worker_bee.pipeline.configure_rate_limit") as configure,
     ):
         try:
-            run_pipeline("brain.db", model="test", requests_per_second=2)
+            run_pipeline(_create_tmp_db(tmp_path), model="test", requests_per_second=2)
         except RuntimeError:
             pass
         else:
@@ -234,10 +226,11 @@ def test_pipeline_progress_file_skips_completed_items_on_resume(tmp_path):
     assert [r["issue"]["belief_id"] for r in second] == ["b-one", "b-two", "b-three"]
 
 
-def test_pipeline_resume_requires_progress_file_before_extract():
+def test_pipeline_resume_requires_progress_file_before_extract(tmp_path):
+    db = tmp_path / "brain.db"
     with patch("worker_bee.pipeline.extract") as extract_mock:
         try:
-            run_pipeline("brain.db", resume=True)
+            run_pipeline(str(db), resume=True)
         except ValueError as exc:
             assert "progress-file" in str(exc)
         else:
@@ -353,11 +346,11 @@ def test_resume_rejects_changed_issue_or_prompt(tmp_path):
     dispatch.assert_called_once()
 
 
-def test_progress_rejects_duplicate_issue_keys():
+def test_progress_rejects_duplicate_issue_keys(tmp_path):
     duplicate = [ISSUES[0], dict(ISSUES[0])]
     with patch("worker_bee.pipeline.extract", return_value=duplicate):
         try:
-            run_pipeline("brain.db")
+            run_pipeline(_create_tmp_db(tmp_path))
         except ValueError as exc:
             assert "duplicate issue keys" in str(exc)
         else:

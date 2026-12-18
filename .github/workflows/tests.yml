@@ -24,4 +24,8 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
 
       - name: Run tests
-        run: uv run --extra test pytest tests/ -v
+        # Pin the interpreter explicitly: `uv python install` only makes a
+        # version available, so without --python `uv run` may pick whichever
+        # interpreter satisfies requires-python and every matrix row would
+        # exercise the same version.
+        run: uv run --python ${{ matrix.python-version }} --extra test pytest tests/ -v

@@ -69,7 +69,6 @@ def filter_acceptance_gates(
         raise FileNotFoundError(f"Database not found: {db_path}")
     if not require_reviewed and not require_verified:
         return issues
-    ensure_schema(db_path)
     # Contradiction issues use a display ID made from all of their members;
     # acceptance applies to every member rather than to that composite string.
     issue_members: dict[int, list[str]] = {}
@@ -87,6 +86,10 @@ def filter_acceptance_gates(
             ids.update(members)
     if not ids:
         return []
+
+    # Only provision once there is something to gate on, so an empty issue list
+    # never mutates the database.
+    ensure_schema(db_path)
 
     accepted: set[str] = set()
     # Keep each query below SQLite's usual host-parameter limit.  This also

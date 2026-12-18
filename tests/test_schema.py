@@ -100,6 +100,63 @@ def test_ensure_schema_raises_for_missing_db_without_creating_it(tmp_path):
     assert not db_path.exists()
 
 
+def test_missing_schema_reports_sentinels_for_uninspectable_paths(tmp_path):
+    """The sentinel entries document why a path cannot be inspected at all."""
+    assert _missing_schema(tmp_path / "absent.db") == ["<missing database file>"]
+
+    garbage = tmp_path / "garbage.db"
+    garbage.write_bytes(b"this is not a sqlite database")
+    assert _missing_schema(garbage) == ["nodes", "justifications", "nogoods"]
+
+
+def test_ensure_schema_warns_and_does_not_raise_for_a_non_sqlite_file(tmp_path, caplog):
+    """A garbage file must not raise out of a read path."""
+    db_path = tmp_path / "garbage.db"
+    db_path.write_bytes(b"this is not a sqlite database")
+    before = _digest(db_path)
+
+    with caplog.at_level("WARNING", logger="worker_bee.schema"):
+        ensure_schema(db_path)
+
+    assert "cannot provision" in caplog.text
+    assert _digest(db_path) == before
+
+
+def test_ensure_schema_tolerates_a_storage_without_close(tmp_path, monkeypatch):
+    """Provisioning must not depend on Storage exposing ``close()``."""
+    import sys
+    import types
+
+    calls = []
+
+    class _StorageWithoutClose:
+        def __init__(self, path):
+            calls.append(path)
+            conn = sqlite3.connect(path)
+            conn.executescript(
+                'CREATE TABLE IF NOT EXISTS nodes ('
+                'id TEXT, text TEXT, truth_value TEXT, source TEXT, '
+                'source_hash TEXT, created_at TEXT, reviewed_at TEXT, verified_at TEXT);'
+                'CREATE TABLE IF NOT EXISTS justifications ('
+                'node_id TEXT, antecedents_json TEXT);'
+                'CREATE TABLE IF NOT EXISTS nogoods (id TEXT, nodes_json TEXT);'
+            )
+            conn.commit()
+            conn.close()
+
+    fake = types.ModuleType("reasons.storage")
+    fake.Storage = _StorageWithoutClose
+    monkeypatch.setitem(sys.modules, "reasons.storage", fake)
+
+    db_path = tmp_path / "brain.db"
+    db_path.touch()
+
+    ensure_schema(db_path)
+
+    assert calls == [str(db_path)]
+    assert {"nodes", "justifications", "nogoods"} <= _tables(db_path)
+
+
 def test_ensure_schema_warns_when_storage_cannot_repair_a_table(tmp_path, caplog):
     """Storage's migrations are bounded; unrepairable staleness must be reported."""
     db_path = tmp_path / "brain.db"

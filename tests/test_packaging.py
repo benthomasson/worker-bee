@@ -1,7 +1,5 @@
 from pathlib import Path
 
-import pytest
-
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -22,7 +20,9 @@ def test_optional_provider_extras_are_declared_in_project_metadata():
 
 def test_wheel_metadata_contains_provider_extra_requirements(tmp_path, monkeypatch):
     """Exercise setuptools' metadata generation, rather than a checked-in artifact."""
-    pytest.importorskip("setuptools")
+    # setuptools is declared in the ``test`` extra, so a missing install is a
+    # real environment error: fail loudly instead of silently skipping the only
+    # test that checks the packaged metadata.
     import setuptools.build_meta as build_meta
 
     monkeypatch.chdir(ROOT)
