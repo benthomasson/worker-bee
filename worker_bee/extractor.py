@@ -226,7 +226,10 @@ def _find_stale(db_path: str) -> list[dict]:
 
 
 def _find_unreviewed(db_path: str) -> list[dict]:
-    """Find derived nodes that haven't been reviewed."""
+    """Find derived nodes that haven't been reviewed.
+
+    Nodes whose ``created_at`` is empty are skipped as well as reviewed ones.
+    """
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     rows = conn.execute("""
@@ -256,7 +259,12 @@ def _normalize_iso(iso_str: str) -> str:
 
     ``datetime.fromisoformat`` only accepts a trailing ``Z`` (UTC designator)
     from Python 3.11 onward, so rewrite it as an explicit ``+00:00`` offset.
+
+    Non-``str`` values are returned unchanged so that ``fromisoformat`` still
+    raises the ``TypeError`` that callers already handle.
     """
+    if not isinstance(iso_str, str):
+        return iso_str
     if iso_str.endswith("Z"):
         return iso_str[:-1] + "+00:00"
     return iso_str
