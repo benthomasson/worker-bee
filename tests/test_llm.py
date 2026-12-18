@@ -928,3 +928,200 @@ def test_cli_invocation_skips_tracing_without_langfuse(monkeypatch):
 
     assert llm.invoke_model("hello", "claude") == "ok"
     assert llm._get_langfuse_client() is None
+
+
+def test_cli_tracing_works_without_langchain_callback_handler(monkeypatch):
+    """A CLI-only install (langfuse SDK but no langfuse.langchain) still traces."""
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+    # Simulate `from langfuse.langchain import CallbackHandler` failing.
+    monkeypatch.setattr(llm, "_HAS_LANGFUSE", False)
+    monkeypatch.setattr(llm, "LangfuseCallbackHandler", None)
+
+    class Result:
+        returncode = 0
+        stdout = '{"result": "ok", "usage": {"input_tokens": 6, "output_tokens": 7}}'
+        stderr = ""
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    assert llm.invoke_model("hello", "claude") == "ok"
+    # The callback handler stays disabled, but the SDK client does not.
+    assert llm._get_langfuse_handler() is None
+    assert len(client.generations) == 1
+    assert client.generations[0].updates[-1]["usage_details"] == {
+        "input": 6,
+        "output": 7,
+    }
+
+
+def test_langfuse_client_prefers_shared_sdk_client(monkeypatch):
+    """Tracing reuses the SDK's shared client instead of a second Langfuse()."""
+    module = ModuleType("langfuse")
+    shared = FakeLangfuseClient()
+    constructed = []
+
+    module.get_client = lambda: shared
+    module.Langfuse = lambda: constructed.append(object())
+    monkeypatch.setitem(sys.modules, "langfuse", module)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+
+    assert llm._get_langfuse_client() is shared
+    assert constructed == []
+
+
+def test_langfuse_client_falls_back_to_langfuse_constructor(monkeypatch):
+    """Langfuse v2 has no get_client(); the constructor is the fallback."""
+    module = ModuleType("langfuse")
+    client = FakeLangfuseClient()
+    module.Langfuse = lambda: client
+    monkeypatch.setitem(sys.modules, "langfuse", module)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+
+    assert llm._get_langfuse_client() is client
+
+
+def test_langfuse_client_falls_back_when_shared_client_uninitialized(monkeypatch):
+    """get_client() raising (uninitialized v3 singleton) still traces."""
+
+    def uninitialized():
+        raise RuntimeError("client not initialized")
+
+    client = FakeLangfuseClient()
+    module = ModuleType("langfuse")
+    module.get_client = uninitialized
+    module.Langfuse = lambda: client
+    monkeypatch.setitem(sys.modules, "langfuse", module)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+
+    assert llm._get_langfuse_client() is client
+
+
+def test_unknown_usage_is_not_reported_as_measured_zero(monkeypatch):
+    """Failed CLI calls must not be traced as 0/0 measured tokens."""
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    class Result:
+        returncode = 1
+        stdout = ""
+        stderr = "boom"
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    with pytest.raises(RuntimeError, match="boom"):
+        llm.invoke_model("hello", "claude")
+
+    assert client.generations[0].updates[-1]["usage_details"] is None
+
+
+def test_cli_tracing_reports_provider_metadata(monkeypatch):
+    """Ollama traces are labelled as ollama, CLI subprocesses as cli."""
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    class Result:
+        returncode = 0
+        stdout = '{"result": "ok"}'
+        stderr = ""
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+    assert llm.invoke_model("hello", "claude") == "ok"
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"response":"ok","prompt_eval_count":1,"eval_count":2}'
+
+    monkeypatch.setattr(
+        llm.urllib.request, "urlopen", lambda request, timeout: FakeResponse()
+    )
+    assert llm.invoke_model("hello", "ollama:test") == "ok"
+
+    assert client.generations[0].kwargs["metadata"]["provider"] == "cli"
+    assert client.generations[1].kwargs["metadata"]["provider"] == "ollama"
+
+
+def test_openai_invocation_is_traced_to_langfuse(monkeypatch):
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    response = SimpleNamespace(
+        output=[SimpleNamespace(
+            type="message",
+            content=[SimpleNamespace(text="ok")],
+        )],
+        usage=SimpleNamespace(input_tokens=8, output_tokens=9),
+    )
+    monkeypatch.setattr(llm, "_HAS_OPENAI", True)
+    monkeypatch.setattr(
+        llm._openai_mod,
+        "OpenAI",
+        lambda: SimpleNamespace(responses=SimpleNamespace(create=lambda **kw: response)),
+    )
+
+    assert llm.invoke_model("hello", "openai:gpt-test") == "ok"
+
+    assert len(client.generations) == 1
+    generation = client.generations[0]
+    assert generation.kwargs["metadata"]["provider"] == "openai"
+    assert generation.updates[-1]["output"] == "ok"
+    assert generation.updates[-1]["usage_details"] == {"input": 8, "output": 9}
+
+
+def test_openai_failure_is_traced_to_langfuse(monkeypatch):
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    def create(**kwargs):
+        raise ValueError("bad request")
+
+    monkeypatch.setattr(llm, "_HAS_OPENAI", True)
+    monkeypatch.setattr(
+        llm._openai_mod, "OpenAI", lambda: SimpleNamespace(responses=SimpleNamespace(create=create))
+    )
+
+    with pytest.raises(RuntimeError, match="bad request"):
+        llm.invoke_model("hello", "openai:gpt-test")
+
+    assert len(client.generations) == 1
+    assert client.generations[0].updates[-1]["level"] == "ERROR"
+    assert client.generations[0].updates[-1]["usage_details"] is None
+
+
+def test_langfuse_env_and_caches_are_isolated_between_tests(monkeypatch):
+    """Ambient Langfuse configuration must not leak into model-invoking tests.
+
+    The autouse fixture in tests/conftest.py neutralizes ``LANGFUSE_PUBLIC_KEY``
+    and resets the module-level caches, so a developer or CI machine with
+    Langfuse installed and configured cannot emit real network traces.
+    """
+    assert "LANGFUSE_PUBLIC_KEY" not in os.environ
+    assert llm._langfuse_handler is None
+    assert llm._langfuse_checked is False
+    assert llm._langfuse_client is None
+    assert llm._langfuse_client_checked is False
+
+    # The SDK client is gated only on the public key, not on the handler.
+    monkeypatch.setattr(llm, "_HAS_LANGFUSE", True)
+    monkeypatch.setattr(llm, "LangfuseCallbackHandler", lambda: object())
+    llm._langfuse_client_checked = False
+    assert llm._get_langfuse_client() is None
+

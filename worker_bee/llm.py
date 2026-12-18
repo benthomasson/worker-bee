@@ -1,15 +1,16 @@
-"""Shared LLM invocation via CLI subprocesses and API providers.
+"""Shared LLM invocation via CLI subprocesses, HTTP, and SDK providers.
 
 Supports named models (claude, gemini), Claude submodels via
 'claude:<model>' syntax, ollama models via 'ollama:<model>',
-and API-based providers via 'api:<model>', 'vertex:<model>', and
-'openai:<model>' (OpenAI Responses API).
+OpenAI models via 'openai:<model>' (the OpenAI Responses API), and
+API-based providers via 'api:<model>' and 'vertex:<model>'.
 
 CLI-based models pipe prompts to stdin and read responses from stdout.
-One-shot API invocations (_invoke_api, _invoke_openai) go through
-LangChain adapters or the OpenAI SDK, with optional Langfuse tracing.
-CLI-based models cannot consume a LangChain callback handler, so their
-calls are reported to Langfuse through the Langfuse SDK instead.
+API-based models ('api:'/'vertex:') use LangChain adapters with optional
+Langfuse tracing through a LangChain callback handler.  The CLI,
+'ollama:', and 'openai:' routes never pass through a LangChain Runnable
+and cannot consume that callback handler, so their calls are reported to
+Langfuse through the Langfuse SDK instead.
 
 Multi-turn tool-use conversations use create_provider(), which returns a
 provider with a send() method returning a ChatResponse: _AnthropicProvider
@@ -203,6 +204,11 @@ _cost_lock = threading.Lock()
 _last_usage: ContextVar[dict[str, int]] = ContextVar(
     "worker_bee_last_usage", default={"prompt_tokens": 0, "completion_tokens": 0}
 )
+# Whether the most recent call actually reported token counts.  Kept out of
+# _last_usage so its documented dict shape stays unchanged.
+_last_usage_known: ContextVar[bool] = ContextVar(
+    "worker_bee_last_usage_known", default=False
+)
 
 _cost_tracker = {
     "calls": 0,
@@ -278,6 +284,7 @@ def _record_cost(
         "prompt_tokens": input_tokens,
         "completion_tokens": output_tokens,
     })
+    _last_usage_known.set(usage_known)
     with _cost_lock:
         _cost_tracker["calls"] += 1
         if not usage_known:
@@ -403,45 +410,75 @@ def _get_langfuse_handler():
 def _get_langfuse_client():
     """Return a cached Langfuse SDK client for tracing non-LangChain calls.
 
-    CLI models run as subprocesses (or raw HTTP for Ollama) and never pass
-    through a LangChain Runnable, so the callback handler used by
-    _invoke_api cannot observe them.  They are recorded through the Langfuse
-    SDK instead.  Enablement follows the same gate as the callback handler so
-    CLI and API tracing switch on together.
+    CLI models run as subprocesses (or raw HTTP for Ollama, or the OpenAI
+    Responses API) and never pass through a LangChain Runnable, so the
+    callback handler used by _invoke_api cannot observe them.  They are
+    recorded through the Langfuse SDK instead.  Enablement is deliberately
+    independent of the callback handler: ``langfuse.langchain`` requires
+    LangChain, but a CLI-only install can still provide the ``langfuse`` SDK
+    and therefore SDK tracing.
     """
     global _langfuse_client, _langfuse_client_checked
+    if _langfuse_client_checked:
+        return _langfuse_client
     with _langfuse_client_lock:
         if _langfuse_client_checked:
             return _langfuse_client
         _langfuse_client_checked = True
-        if not _get_langfuse_handler():
+        if not os.environ.get("LANGFUSE_PUBLIC_KEY"):
+            logger.debug("Langfuse SDK tracing disabled (no public key)")
             return None
         try:
-            from langfuse import Langfuse
-            _langfuse_client = Langfuse()
+            import langfuse as _langfuse_mod
+            # Prefer the SDK's shared client (v3+) so SDK tracing does not
+            # create a second client/flush handle alongside the callback
+            # handler; fall back to constructing one (v2, or a v3 SDK whose
+            # global client has not been initialized yet).
+            client = None
+            get_client = getattr(_langfuse_mod, "get_client", None)
+            if get_client is not None:
+                try:
+                    client = get_client()
+                except Exception:
+                    client = None
+            if client is None:
+                client = _langfuse_mod.Langfuse()
+            _langfuse_client = client
         except Exception:
             logger.warning("Langfuse client unavailable for CLI tracing", exc_info=True)
             _langfuse_client = None
         return _langfuse_client
 
 
-def _trace_cli_call(model: str, prompt: str, output=None, error=None) -> None:
-    """Record a CLI/Ollama model call as a Langfuse generation.
+def _trace_cli_call(
+    model: str,
+    prompt: str,
+    output=None,
+    error=None,
+    provider: str = "cli",
+) -> None:
+    """Record a non-LangChain model call as a Langfuse generation.
 
-    Best effort: tracing failures must never break a model invocation.
-    Supports both the Langfuse v3 (start_as_current_generation) and v2
-    (client.trace()) SDK shapes.
+    Used for CLI subprocess calls, one-shot Ollama HTTP calls, and OpenAI
+    Responses API calls.  Best effort: tracing failures must never break a
+    model invocation.  Supports both the Langfuse v3
+    (start_as_current_generation) and v2 (client.trace()) SDK shapes.
+
+    Token usage is only reported when the provider actually supplied it;
+    unknown usage is left as ``None`` rather than presented as measured zero.
     """
     try:
         client = _get_langfuse_client()
         if not client:
             return
-        usage = get_last_usage()
-        usage_details = {
-            "input": usage.get("prompt_tokens", 0),
-            "output": usage.get("completion_tokens", 0),
-        }
-        metadata = {"provider": "cli", "model": model}
+        usage_details = None
+        if _last_usage_known.get():
+            usage = get_last_usage()
+            usage_details = {
+                "input": usage.get("prompt_tokens", 0),
+                "output": usage.get("completion_tokens", 0),
+            }
+        metadata = {"provider": provider, "model": model}
         end_fields = {"output": output}
         if error is not None:
             end_fields["level"] = "ERROR"
@@ -471,8 +508,9 @@ def resolve_model_cmd(model: str) -> list[str]:
     via 'gemini:<model>' (e.g. 'gemini:gemini-2.5-flash'), and
     ollama models via 'ollama:<model>' syntax (e.g. 'ollama:gemma3:4b').
 
-    API-based models ('api:<model>', 'vertex:<model>') are handled
-    by _invoke_api() and should not reach this function.
+    Models handled outside this function are rejected here: 'openai:<model>'
+    is handled by _invoke_openai() (OpenAI Responses API, not a CLI), and
+    'api:<model>'/'vertex:<model>' are handled by _invoke_api().
     """
     if model in MODEL_COMMANDS:
         return MODEL_COMMANDS[model]
@@ -575,6 +613,7 @@ def _invoke_api(prompt: str, model: str, timeout: int = 300) -> str:
 def reset_last_usage() -> None:
     """Clear usage before an invocation (useful when an adapter has no usage)."""
     _last_usage.set({"prompt_tokens": 0, "completion_tokens": 0})
+    _last_usage_known.set(False)
 
 
 def get_last_usage() -> dict[str, int]:
@@ -642,14 +681,20 @@ def invoke_model(prompt: str, model: str = "claude", timeout: int = 300) -> str:
 
 
 def _invoke_openai(prompt: str, model: str, timeout: int = 300) -> str:
-    """Invoke an OpenAI model via the Responses API."""
+    """Invoke an OpenAI model via the Responses API.
+
+    Traced through the Langfuse SDK because the Responses API call never
+    passes through a LangChain Runnable that could consume the callback
+    handler.
+    """
     if not _HAS_OPENAI:
         _record_failed_call(model)
-        raise _optional_dependency_error(
-            "openai",
+        error = ImportError(
             "openai is required for openai: models. "
             "Install with: pip install openai",
         )
+        _trace_cli_call(model, prompt, error=error, provider="openai")
+        raise error
     openai_model = model.split(":", 1)[1]
     try:
         client = _openai_mod.OpenAI()
@@ -660,6 +705,7 @@ def _invoke_openai(prompt: str, model: str, timeout: int = 300) -> str:
         )
     except Exception as exc:
         _record_failed_call(model)
+        _trace_cli_call(model, prompt, error=exc, provider="openai")
         _normalize_provider_exception(exc, model, timeout)
     try:
         text = ""
@@ -679,9 +725,11 @@ def _invoke_openai(prompt: str, model: str, timeout: int = 300) -> str:
             0.0,
             usage_known=usage_known,
         )
+        _trace_cli_call(model, prompt, output=text, provider="openai")
         return text
-    except Exception:
+    except Exception as exc:
         _record_failed_call(model)
+        _trace_cli_call(model, prompt, error=exc, provider="openai")
         raise
 
 
@@ -694,9 +742,9 @@ def _invoke_ollama(prompt: str, model: str, timeout: int = 300) -> str:
     try:
         text = _invoke_ollama_request(prompt, model, timeout)
     except Exception as exc:
-        _trace_cli_call(model, prompt, error=exc)
+        _trace_cli_call(model, prompt, error=exc, provider="ollama")
         raise
-    _trace_cli_call(model, prompt, output=text)
+    _trace_cli_call(model, prompt, output=text, provider="ollama")
     return text
 
 
