@@ -440,7 +440,7 @@ def _invoke_api(prompt: str, model: str, timeout: int = 300) -> str:
                 raise _optional_dependency_error(
                     "langchain_anthropic",
                     "langchain-anthropic is required for api: models. "
-                    "Install with: pip install langchain-anthropic",
+                    'Install with: pip install "ftl-worker-bee[api]"'
                 )
             llm = ChatAnthropic(model=name, timeout=float(timeout))
         elif prefix == "vertex":
@@ -448,7 +448,7 @@ def _invoke_api(prompt: str, model: str, timeout: int = 300) -> str:
                 raise _optional_dependency_error(
                     "langchain_google_vertexai.model_garden",
                     "langchain-google-vertexai is required for vertex: models. "
-                    "Install with: pip install langchain-google-vertexai",
+                    'Install with: pip install "ftl-worker-bee[vertex]"'
                 )
             project = os.environ.get("GOOGLE_CLOUD_PROJECT")
             if not project:

@@ -25,6 +25,9 @@ reasons.db → Extract → Review → Trace → Verify → Fix → reasons.db
 uv pip install -e .
 ```
 
+Backend extras use the same editable install, e.g. `uv pip install -e ".[api]"`
+for the Anthropic `api:`/`vertex:` providers.
+
 ## Usage
 
 ### Extract issues from a belief database
@@ -180,7 +183,7 @@ Persistent notes (`.worker-bee/notes.jsonl`) survive across sessions. The bee re
 - At least one LLM backend:
   - [Ollama](https://ollama.com/) with a 64K+ context model (e.g. Qwen 3 27B)
   - [OpenAI API key](https://platform.openai.com/) (`pip install openai`)
-  - [Anthropic API key](https://console.anthropic.com/) (`pip install "ftl-worker-bee[api]"`)
+  - [Anthropic API key](https://console.anthropic.com/) (`pip install "ftl-worker-bee[api]"`, or `uv pip install -e ".[api]"` from a checkout)
 - A [reasons.db](https://github.com/benthomasson/ftl-reasons) belief database
 - [ftl-reasons](https://github.com/benthomasson/ftl-reasons) (installed automatically)
 
