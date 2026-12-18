@@ -273,3 +273,149 @@ def test_init_log_survives_retention_failure(tmp_path, monkeypatch):
     log = editor._init_log(tmp_path, "task", "model", False)
     log["file"].close()
     assert log["path"].exists()
+
+
+def _run_single_tool_turn(tmp_path, monkeypatch, block, **kwargs):
+    """Run two turns: one tool call, then a text-only finish."""
+    responses = iter([
+        ChatResponse(content=[block], stop_reason="tool_use"),
+        ChatResponse(content=[TextBlock("done")], stop_reason="end_turn"),
+    ])
+
+    def fake_dispatch(messages, **kw):
+        return next(responses)
+
+    monkeypatch.setattr(editor, "dispatch_chat", fake_dispatch)
+    return editor.run_edit_loop(
+        "test", model="test", max_turns=2, log_dir=tmp_path,
+        workspace_root=tmp_path, **kwargs
+    )
+
+
+def _tool_results(session):
+    return [step.tool_result for step in session.steps if step.role == "tool"]
+
+
+def test_run_edit_loop_validates_tool_input_before_dispatch(tmp_path, monkeypatch):
+    # write_file is a registry tool whose implementation would create the file;
+    # a rejected call must leave the filesystem untouched.
+    target = tmp_path / "written.txt"
+
+    session = _run_single_tool_turn(
+        tmp_path, monkeypatch,
+        ToolUseBlock(
+            "tool-1", "write_file", {"path": str(target), "content": 42},
+        ),
+    )
+
+    assert not target.exists()
+    results = _tool_results(session)
+    assert len(results) == 1
+    result = results[0]
+    assert result.ok is False
+    assert "Invalid input for tool 'write_file'" in result
+    assert "field 'content' must be string" in result
+
+    log_records = [
+        json.loads(line) for line in Path(session.log_path).read_text().splitlines()
+    ]
+    tool_events = [record for record in log_records if record["event"] == "tool_result"]
+    assert len(tool_events) == 1
+    assert tool_events[0]["ok"] is False
+
+
+def test_run_edit_loop_validates_against_advertised_custom_schema(tmp_path, monkeypatch):
+    custom_tools = [{
+        "name": "custom_probe",
+        "description": "probe",
+        "input_schema": {
+            "type": "object",
+            "properties": {"mode": {"type": "string", "enum": ["fast", "safe"]}},
+            "required": ["mode"],
+        },
+    }]
+
+    session = _run_single_tool_turn(
+        tmp_path, monkeypatch,
+        ToolUseBlock("tool-1", "custom_probe", {"mode": "reckless"}),
+        custom_tools=custom_tools,
+    )
+
+    # The registry has no schema for custom_probe, so only the schema
+    # advertised to the provider this session can reject the call.
+    results = _tool_results(session)
+    assert len(results) == 1
+    result = results[0]
+    assert result.ok is False
+    assert "Invalid input for tool 'custom_probe'" in result
+    assert "must be one of: fast, safe" in result
+
+
+def test_run_edit_loop_dispatches_schema_valid_tool_input(tmp_path, monkeypatch):
+    # A real registry tool runs end to end: validation passes and the tool
+    # implementation produces the result (nothing is monkeypatched away).
+    session = _run_single_tool_turn(
+        tmp_path, monkeypatch,
+        ToolUseBlock("tool-1", "run_command", {"command": "pwd"}),
+    )
+
+    results = _tool_results(session)
+    assert len(results) == 1
+    result = results[0]
+    assert "Invalid input for tool" not in result
+    assert result.ok is True
+
+
+def test_run_edit_loop_reports_unknown_tool_for_valid_custom_tool(
+    tmp_path, monkeypatch,
+):
+    # A custom tool that passes its advertised schema but has no implementation
+    # still fails at dispatch; the gate must not mask that as a success.
+    custom_tools = [{
+        "name": "custom_probe",
+        "description": "probe",
+        "input_schema": {
+            "type": "object",
+            "properties": {"mode": {"type": "string"}},
+            "required": ["mode"],
+        },
+    }]
+
+    session = _run_single_tool_turn(
+        tmp_path, monkeypatch,
+        ToolUseBlock("tool-1", "custom_probe", {"mode": "safe"}),
+        custom_tools=custom_tools,
+    )
+
+    results = _tool_results(session)
+    assert len(results) == 1
+    assert results[0] == "Unknown tool: custom_probe"
+    assert results[0].ok is False
+
+
+def test_run_edit_loop_uses_advertised_schema_for_registry_tool(
+    tmp_path, monkeypatch,
+):
+    # A custom_tools entry that reuses a registry tool name with a looser schema
+    # is authoritative: the call is not re-validated against the registry
+    # schema behind the caller's back.
+    custom_tools = [{
+        "name": "read_file",
+        "description": "loose read",
+        "input_schema": {"type": "object", "properties": {}},
+    }]
+
+    session = _run_single_tool_turn(
+        tmp_path, monkeypatch,
+        # read_file's registry schema requires "path"; the advertised one does
+        # not, so the call reaches the implementation and fails there.
+        ToolUseBlock("tool-1", "read_file", {"offset": 1}),
+        custom_tools=custom_tools,
+    )
+
+    results = _tool_results(session)
+    assert len(results) == 1
+    assert "Invalid input for tool" not in results[0]
+    assert "Error executing tool 'read_file'" in results[0]
+    assert results[0].ok is False
+

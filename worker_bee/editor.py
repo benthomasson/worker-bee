@@ -24,6 +24,7 @@ from worker_bee.tools import (
     set_notes_file,
     set_read_only_paths,
     set_workspace_root,
+    validate_tool_input,
 )
 from worker_bee.llm import TextBlock, ToolUseBlock, format_cost_summary
 from worker_bee.log_retention import cleanup_logs
@@ -351,6 +352,38 @@ def run_edit_loop(
     elif get_mcp_store():
         tools.extend(BELIEF_TOOLS)
 
+    # Validate model-supplied tool input against the exact schema that was
+    # advertised to the provider for this session before dispatching it, so a
+    # malformed call cannot reach a tool implementation (or, in the
+    # custom_tools case, skip validation entirely).  This gate covers the calls
+    # dispatched through execute_tool; the session-memory helpers (list_memory,
+    # retrieve_memory, write_note) and ask_user_question are handled inline in
+    # the tool loop below and never reach it.
+    advertised_schemas = {
+        tool["name"]: tool.get("input_schema") for tool in tools
+    }
+
+    def call_tool(name: str, tool_input: object) -> ToolResult:
+        schema = advertised_schemas.get(name)
+        if schema is None:
+            return execute_tool(name, tool_input)
+        try:
+            validation_error = validate_tool_input(name, tool_input, schema)
+        except Exception:
+            # A malformed advertised schema must not abort the session; fall
+            # back to execute_tool's own registry-schema validation.
+            logger.exception("schema validation failed: %s", name)
+            return execute_tool(name, tool_input)
+        if validation_error:
+            logger.warning("tool input rejected: %s: %s", name, validation_error)
+            return ToolResult(
+                f"Invalid input for tool '{name}': {validation_error}", ok=False
+            )
+        # Pass the advertised schema on so it is the single schema applied: the
+        # registry schema stays authoritative only for calls that arrive
+        # without an advertised schema.
+        return execute_tool(name, tool_input, schema)
+
     ctx_limit = num_ctx or 0
     ctx_warn_threshold = int(ctx_limit * ctx_limit_pct) if ctx_limit and ctx_limit_pct else 0
 
@@ -492,7 +525,7 @@ def run_edit_loop(
                     name=block.input.get("name"),
                 )
             elif block.name in ("list_notes", "update_note", "delete_note"):
-                result_text = execute_tool(block.name, block.input)
+                result_text = call_tool(block.name, block.input)
                 memory.refresh_notes()
             elif dry_run:
                 result_text = "(dry-run: tool not executed)"
@@ -507,13 +540,13 @@ def run_edit_loop(
                     result_text = "(skipped by user)"
                 else:
                     try:
-                        result_text = execute_tool(block.name, block.input)
+                        result_text = call_tool(block.name, block.input)
                     except KeyboardInterrupt:
                         result_text = "(interrupted by user)"
                         abort = True
             else:
                 try:
-                    result_text = execute_tool(block.name, block.input)
+                    result_text = call_tool(block.name, block.input)
                 except KeyboardInterrupt:
                     result_text = "(interrupted by user)"
                     abort = True
