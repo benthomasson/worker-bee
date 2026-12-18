@@ -3,17 +3,65 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
 from worker_bee.diagnostics import get_logger
+from worker_bee.query_plan import QueryPlanStep, explain_query_plan
 
 logger = get_logger(__name__)
+
+# The statements below are the extractor's database access, kept as constants so
+# their access path can be explained and asserted (see access_paths) instead of
+# only being visible as a string inline in the query function.  ``{placeholders}``
+# marks the host-parameter list built from a variable-length ID batch.
+ACCEPTANCE_GATES_SQL = (
+    "SELECT id, truth_value, reviewed_at, verified_at FROM nodes "
+    "WHERE id IN ({placeholders})"
+)
+NOGOODS_SQL = "SELECT id, nodes_json FROM nogoods"
+COUNT_IN_MEMBERS_SQL = (
+    "SELECT COUNT(*) as c FROM nodes WHERE id IN ({placeholders}) "
+    "AND truth_value = 'IN'"
+)
+FIND_GATED_SQL = """
+        SELECT j.node_id, j.antecedents_json, n.text, n.source
+        FROM justifications j
+        JOIN nodes n ON n.id = j.node_id
+        WHERE n.truth_value = 'IN'
+          AND (n.verified_at IS NULL OR n.verified_at = '')
+        ORDER BY j.rowid
+    """
+FIND_GATED_OUT_SQL = (
+    "SELECT id FROM nodes WHERE id IN ({placeholders}) AND truth_value = 'OUT'"
+)
+FIND_STALE_SQL = """
+        SELECT id, text, source, source_hash, created_at
+        FROM nodes
+        WHERE truth_value = 'IN'
+          AND source != ''
+          AND created_at != ''
+    """
+FIND_UNREVIEWED_SQL = """
+        SELECT id, text, source
+        FROM nodes
+        WHERE truth_value = 'IN'
+          AND created_at != ''
+          AND (reviewed_at IS NULL OR reviewed_at = '')
+    """
+
+
+_EXTRACT_TYPES = ("gated", "contradiction", "stale", "unreviewed")
 
 
 def extract(db_path: str | Path, *, types: list[str] | None = None) -> list[dict]:
     """Query reasons.db for actionable issues.
+
+    ``types`` narrows extraction to the named issue types; ``None`` or an empty
+    list extracts every type.  Raises ``FileNotFoundError`` when *db_path* does
+    not exist.
 
     Returns a list of issue dicts, each with: id, type, belief_id,
     belief_text, source_files, description.
@@ -24,7 +72,18 @@ def extract(db_path: str | Path, *, types: list[str] | None = None) -> list[dict
         raise FileNotFoundError(f"Database not found: {db_path}")
 
     issues: list[dict] = []
-    all_types = types or ["gated", "contradiction", "stale", "unreviewed"]
+    all_types = types or list(_EXTRACT_TYPES)
+
+    if logger.isEnabledFor(logging.DEBUG):
+        # Access-path quality is only observable by planning the statements, so
+        # report the plans chosen for this database when diagnostics are on.
+        # A partial (unplannable statement) or unreadable database must not turn
+        # a diagnostic into an extraction failure, so any sqlite3 error while
+        # planning is reported instead of raised.
+        try:
+            access_paths(db_path, types=all_types)
+        except sqlite3.DatabaseError as exc:
+            logger.warning("extract: access path unavailable: %s", exc)
 
     if "gated" in all_types:
         issues.extend(_find_gated(str(db_path)))
@@ -85,8 +144,7 @@ def filter_acceptance_gates(
             batch = id_list[start:start + batch_size]
             placeholders = ",".join("?" for _ in batch)
             rows = conn.execute(
-                f"SELECT id, truth_value, reviewed_at, verified_at FROM nodes "
-                f"WHERE id IN ({placeholders})", tuple(batch)
+                ACCEPTANCE_GATES_SQL.format(placeholders=placeholders), tuple(batch)
             ).fetchall()
             accepted.update(
                 row[0] for row in rows
@@ -102,18 +160,66 @@ def filter_acceptance_gates(
     ]
 
 
+def access_paths(
+    db_path: str | Path, *, types: list[str] | None = None
+) -> dict[str, list[QueryPlanStep]]:
+    """Return the access path SQLite chooses for each extractor statement.
+
+    Extraction is the module's database boundary, so this is where access-path
+    quality becomes observable: ``EXPLAIN QUERY PLAN`` compiles each statement
+    and reports whether it searches an index or scans a table.  Statements with
+    variable-length ID lists are planned with a single representative host
+    parameter, which is the shape used for a small batch.
+
+    ``types`` narrows the report to the statements a matching :func:`extract`
+    call would run, so a caller asking for one issue type is not told about a
+    table its extraction does not touch.  ``None`` or an empty list reports
+    every statement.  ``acceptance_gates`` is always included because
+    :func:`filter_acceptance_gates` applies to every extraction result.
+    """
+    db_path = Path(db_path)
+    if not db_path.exists():
+        raise FileNotFoundError(f"Database not found: {db_path}")
+    selected = types or list(_EXTRACT_TYPES)
+    plans = {
+        "acceptance_gates": (ACCEPTANCE_GATES_SQL.format(placeholders="?"), ("x",)),
+    }
+    if "gated" in selected:
+        plans["gated"] = (FIND_GATED_SQL, ())
+        plans["gated_out"] = (FIND_GATED_OUT_SQL.format(placeholders="?"), ("x",))
+    if "contradiction" in selected:
+        plans["nogoods"] = (NOGOODS_SQL, ())
+        plans["count_in_members"] = (
+            COUNT_IN_MEMBERS_SQL.format(placeholders="?"),
+            ("x",),
+        )
+    if "stale" in selected:
+        plans["stale"] = (FIND_STALE_SQL, ())
+    if "unreviewed" in selected:
+        plans["unreviewed"] = (FIND_UNREVIEWED_SQL, ())
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        observed = {
+            name: explain_query_plan(conn, sql, params)
+            for name, (sql, params) in plans.items()
+        }
+    finally:
+        conn.close()
+    for name, steps in observed.items():
+        logger.debug(
+            "extract: %s access path: %s",
+            name,
+            "; ".join(step.detail for step in steps),
+        )
+    return observed
+
+
 def _find_gated(db_path: str) -> list[dict]:
     """Find nodes that are IN but have an OUT antecedent."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    rows = conn.execute("""
-        SELECT j.node_id, j.antecedents_json, n.text, n.source
-        FROM justifications j
-        JOIN nodes n ON n.id = j.node_id
-        WHERE n.truth_value = 'IN'
-          AND (n.verified_at IS NULL OR n.verified_at = '')
-        ORDER BY j.rowid
-    """).fetchall()
+    rows = conn.execute(FIND_GATED_SQL).fetchall()
 
     issues = []
     issues_by_node = {}
@@ -127,7 +233,7 @@ def _find_gated(db_path: str) -> list[dict]:
         out_ids = {
             out_ant["id"]
             for out_ant in conn.execute(
-                f"SELECT id FROM nodes WHERE id IN ({placeholders}) AND truth_value = 'OUT'",
+                FIND_GATED_OUT_SQL.format(placeholders=placeholders),
                 antecedents,
             )
         }
@@ -165,7 +271,7 @@ def _find_contradictions(db_path: str) -> list[dict]:
     """Find nogoods where all member nodes are still IN."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    rows = conn.execute("SELECT id, nodes_json FROM nogoods").fetchall()
+    rows = conn.execute(NOGOODS_SQL).fetchall()
 
     issues = []
     for row in rows:
@@ -175,7 +281,7 @@ def _find_contradictions(db_path: str) -> list[dict]:
 
         placeholders = ",".join("?" for _ in members)
         in_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE id IN ({placeholders}) AND truth_value = 'IN'",
+            COUNT_IN_MEMBERS_SQL.format(placeholders=placeholders),
             members,
         ).fetchone()["c"]
 
@@ -197,13 +303,7 @@ def _find_stale(db_path: str) -> list[dict]:
     """Find nodes whose source files may have changed since derivation."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    rows = conn.execute("""
-        SELECT id, text, source, source_hash, created_at
-        FROM nodes
-        WHERE truth_value = 'IN'
-          AND source != ''
-          AND created_at != ''
-    """).fetchall()
+    rows = conn.execute(FIND_STALE_SQL).fetchall()
     conn.close()
 
     issues = []
@@ -232,13 +332,7 @@ def _find_unreviewed(db_path: str) -> list[dict]:
     """
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    rows = conn.execute("""
-        SELECT id, text, source
-        FROM nodes
-        WHERE truth_value = 'IN'
-          AND created_at != ''
-          AND (reviewed_at IS NULL OR reviewed_at = '')
-    """).fetchall()
+    rows = conn.execute(FIND_UNREVIEWED_SQL).fetchall()
     conn.close()
 
     return [

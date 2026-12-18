@@ -1,11 +1,28 @@
 """Tests for the extractor module."""
 
+import io
 import json
 import sqlite3
 
 import pytest
 
-from worker_bee.extractor import extract, filter_acceptance_gates
+from worker_bee.diagnostics import configure_logging, reset_logging
+
+from worker_bee.extractor import (
+    ACCEPTANCE_GATES_SQL,
+    COUNT_IN_MEMBERS_SQL,
+    FIND_GATED_SQL,
+    access_paths,
+    extract,
+    filter_acceptance_gates,
+)
+from worker_bee.query_plan import (
+    QueryPlanStep,
+    assert_uses_index,
+    explain_query_plan,
+    plan_indexes,
+    scanned_tables,
+)
 
 
 @pytest.fixture
@@ -381,3 +398,144 @@ def test_extract_type_filter(reasons_db):
 
     issues = extract(reasons_db, types=["gated"])
     assert len(issues) == 0
+
+
+def test_access_paths_explains_every_extractor_statement(reasons_db):
+    paths = access_paths(reasons_db)
+
+    assert set(paths) == {
+        "acceptance_gates", "gated", "gated_out", "nogoods", "count_in_members",
+        "stale", "unreviewed",
+    }
+    for name, steps in paths.items():
+        assert steps, f"{name} produced no query plan"
+        assert all(isinstance(step, QueryPlanStep) for step in steps)
+
+
+def test_access_paths_narrows_to_requested_types(reasons_db):
+    paths = access_paths(reasons_db, types=["unreviewed"])
+
+    # Acceptance gating applies to any extraction result, so its lookup stays;
+    # tables no requested extract type reads are not planned.
+    assert set(paths) == {"acceptance_gates", "unreviewed"}
+
+    assert set(access_paths(reasons_db, types=[])) == {
+        "acceptance_gates", "gated", "gated_out", "nogoods", "count_in_members",
+        "stale", "unreviewed",
+    }
+
+
+def test_acceptance_gate_lookup_searches_the_id_index(reasons_db):
+    conn = sqlite3.connect(str(reasons_db))
+    try:
+        steps = assert_uses_index(
+            conn,
+            ACCEPTANCE_GATES_SQL.format(placeholders="?, ?"),
+            ("node-a", "node-b"),
+        )
+    finally:
+        conn.close()
+
+    # Which index SQLite names for the primary key is version specific, so only
+    # the structural claim (index search, no full scan) is asserted.
+    assert plan_indexes(steps)
+    assert scanned_tables(steps) == []
+
+
+def test_contradiction_lookups_search_the_id_index(reasons_db):
+    conn = sqlite3.connect(str(reasons_db))
+    try:
+        steps = assert_uses_index(
+            conn,
+            COUNT_IN_MEMBERS_SQL.format(placeholders="?, ?"),
+            ("node-a", "node-b"),
+        )
+    finally:
+        conn.close()
+
+    assert plan_indexes(steps)
+    assert scanned_tables(steps) == []
+
+
+def test_gated_extraction_joins_on_the_node_id_index(reasons_db):
+    conn = sqlite3.connect(str(reasons_db))
+    try:
+        steps = explain_query_plan(conn, FIND_GATED_SQL)
+    finally:
+        conn.close()
+
+    # The nodes lookup is an index search; the justifications side is read in
+    # rowid order, which the plan may report as a scan of that table (via its
+    # alias), depending on SQLite's chosen join order.
+    assert plan_indexes(steps)
+    assert "nodes" not in scanned_tables(steps)
+
+
+def test_access_paths_missing_db(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        access_paths(tmp_path / "nonexistent.db")
+
+
+def test_extract_reports_access_paths_at_debug(reasons_db):
+    stream = io.StringIO()
+    configure_logging("debug", stream=stream)
+    try:
+        issues = extract(reasons_db)
+    finally:
+        reset_logging()
+
+    assert issues == []
+    # Assert that a plan was reported per planned statement rather than matching
+    # SQLite's version-specific plan wording.
+    written = stream.getvalue()
+    for name in ("acceptance_gates", "gated", "nogoods", "stale", "unreviewed"):
+        assert f"{name} access path:" in written
+
+
+def test_extract_survives_partial_database_at_debug(tmp_path):
+    """An unplannable statement must not turn the diagnostic into a failure."""
+    db_path = tmp_path / "partial.db"
+    # nodes lacks verified_at, so the acceptance-gate statement cannot be
+    # planned; the unreviewed statement itself is satisfied by this schema.
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE nodes (id TEXT, text TEXT, source TEXT, truth_value TEXT, "
+        "created_at TEXT, reviewed_at TEXT)"
+    )
+    conn.close()
+
+    stream = io.StringIO()
+    configure_logging("debug", stream=stream)
+    try:
+        issues = extract(db_path, types=["unreviewed"])
+    finally:
+        reset_logging()
+
+    assert issues == []
+    assert "access path unavailable" in stream.getvalue()
+
+
+def test_extract_plans_only_the_requested_types_at_debug(tmp_path):
+    """Tables a requested type does not read must not be planned."""
+    db_path = tmp_path / "nodes_only.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "CREATE TABLE nodes (id TEXT PRIMARY KEY, text TEXT, source TEXT, "
+        "truth_value TEXT, verified_at TEXT, created_at TEXT, reviewed_at TEXT)"
+    )
+    conn.close()
+
+    stream = io.StringIO()
+    configure_logging("debug", stream=stream)
+    try:
+        issues = extract(db_path, types=["unreviewed"])
+    finally:
+        reset_logging()
+
+    assert issues == []
+    written = stream.getvalue()
+    assert "unreviewed access path:" in written
+    # justifications/nogoods do not exist here, so planning the gated or
+    # contradiction statements would have warned about a missing table.
+    assert "access path unavailable" not in written
+    assert "gated access path:" not in written

@@ -36,6 +36,7 @@ MODULES_WITH_LOGGING = [
     "mcp_beliefs",
     "tools",
     "llm",
+    "query_plan",
 ]
 
 
