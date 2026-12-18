@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from worker_bee.cli import main
+from worker_bee.editor import EditSession
 
 
 def test_no_command_prints_help_and_succeeds(capsys):
@@ -139,6 +140,48 @@ def test_operational_errors_return_status_one_without_traceback(capsys, tmp_path
     assert captured.err.startswith("Error: ")
     assert "Database not found" in captured.err
     assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("argv, target", [
+    (["edit", "task"], "worker_bee.editor.run_edit_loop"),
+    (["prompt", "task"], "worker_bee.editor.run_edit_loop"),
+    (["fix", "brain.db", "belief"], "worker_bee.fixer.fix_belief"),
+])
+def test_incomplete_edit_sessions_return_status_one(argv, target, capsys):
+    session = EditSession(task="task", model="ollama:qwen3.8:27b", turns_used=20)
+
+    with patch(target, return_value=session):
+        result = main(argv)
+
+    assert result == 1
+    assert "did not complete" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv, target", [
+    (["edit", "task"], "worker_bee.editor.run_edit_loop"),
+    (["prompt", "task"], "worker_bee.editor.run_edit_loop"),
+    (["fix", "brain.db", "belief"], "worker_bee.fixer.fix_belief"),
+])
+def test_completed_edit_sessions_return_status_zero(argv, target):
+    session = EditSession(task="task", model="ollama:qwen3.8:27b",
+                          turns_used=3, completed=True)
+
+    with patch(target, return_value=session):
+        assert main(argv) == 0
+
+
+@pytest.mark.parametrize("argv, target", [
+    (["edit", "task", "--dry-run"], "worker_bee.editor.run_edit_loop"),
+    (["prompt", "task", "--dry-run"], "worker_bee.editor.run_edit_loop"),
+    (["fix", "brain.db", "belief", "--dry-run"], "worker_bee.fixer.fix_belief"),
+])
+def test_dry_run_edit_sessions_keep_status_zero(argv, target):
+    # --dry-run only previews the work (`fix --dry-run` skips the loop
+    # entirely), so a dry-run session is never expected to report completion.
+    session = EditSession(task="task", model="ollama:qwen3.8:27b")
+
+    with patch(target, return_value=session):
+        assert main(argv) == 0
 
 
 def test_mcp_configuration_errors_return_status_one(capsys):
