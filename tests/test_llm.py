@@ -795,6 +795,7 @@ def _enable_fake_langfuse(monkeypatch, client):
     monkeypatch.setattr(llm, "_langfuse_client", None)
     monkeypatch.setattr(llm, "_langfuse_client_checked", False)
     monkeypatch.setattr(llm, "_langfuse_client_warned", False)
+    monkeypatch.setattr(llm, "_langfuse_client_retry_after", 0.0)
 
 
 def test_cli_invocation_is_traced_to_langfuse(monkeypatch):
@@ -1025,14 +1026,77 @@ def test_langfuse_client_construction_failure_is_not_cached(monkeypatch):
     monkeypatch.setattr(llm, "_langfuse_client", None)
     monkeypatch.setattr(llm, "_langfuse_client_checked", False)
     monkeypatch.setattr(llm, "_langfuse_client_warned", False)
+    monkeypatch.setattr(llm, "_langfuse_client_retry_after", 0.0)
 
     assert llm._get_langfuse_client() is None
     assert llm._langfuse_client_checked is False
 
-    # The next call retries and succeeds rather than staying disabled.
+    # Once the retry cooldown elapses the next call retries and succeeds
+    # rather than staying disabled for the process lifetime.
+    monkeypatch.setattr(llm, "_langfuse_client_retry_after", 0.0)
     assert llm._get_langfuse_client() is client
     assert llm._langfuse_client_checked is True
     assert len(attempts) == 2
+
+
+def test_langfuse_client_failure_backs_off_before_retrying(monkeypatch):
+    """A persistent construction failure must not be retried on every call."""
+    attempts = []
+
+    def build():
+        attempts.append(1)
+        raise RuntimeError("still down")
+
+    module = ModuleType("langfuse")
+    module.Langfuse = build
+    monkeypatch.setitem(sys.modules, "langfuse", module)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client_warned", False)
+    monkeypatch.setattr(llm, "_langfuse_client_retry_after", 0.0)
+
+    assert llm._get_langfuse_client() is None
+    assert len(attempts) == 1
+    assert llm._langfuse_client_retry_after > 0
+
+    # Within the cooldown no construction is attempted.
+    for _ in range(3):
+        assert llm._get_langfuse_client() is None
+    assert len(attempts) == 1
+    assert llm._langfuse_client_checked is False
+
+
+def test_langfuse_client_broken_sdk_import_is_cached_as_disabled(
+    monkeypatch, caplog
+):
+    """A non-ImportError from `import langfuse` must not escape or repeat."""
+    import builtins
+
+    original_import = builtins.__import__
+
+    def broken_import(name, *args, **kwargs):
+        if name == "langfuse":
+            raise RuntimeError("broken install")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "langfuse", raising=False)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client_warned", False)
+    monkeypatch.setattr(llm, "_langfuse_client_retry_after", 0.0)
+    monkeypatch.setattr(builtins, "__import__", broken_import)
+
+    with caplog.at_level(logging.WARNING, logger="worker_bee.llm"):
+        assert llm._get_langfuse_client() is None
+
+    assert llm._langfuse_client_checked is True
+    assert llm._langfuse_client is None
+    assert any(
+        "langfuse SDK unavailable" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_langfuse_client_failure_warns_only_once(monkeypatch, caplog):
@@ -1051,6 +1115,9 @@ def test_langfuse_client_failure_warns_only_once(monkeypatch, caplog):
 
     with caplog.at_level(logging.WARNING, logger="worker_bee.llm"):
         for _ in range(3):
+            # Clear the retry cooldown so each call really re-attempts
+            # construction and the warn-once logic is what suppresses output.
+            monkeypatch.setattr(llm, "_langfuse_client_retry_after", 0.0)
             assert llm._get_langfuse_client() is None
 
     warnings = [
@@ -1104,6 +1171,22 @@ def test_unknown_usage_is_not_reported_as_measured_zero(monkeypatch):
         llm.invoke_model("hello", "claude")
 
     assert client.generations[0].updates[-1]["usage_details"] is None
+
+
+def test_error_trace_does_not_reuse_stale_usage(monkeypatch):
+    """A failed call must not report usage recorded by an earlier call."""
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    # Simulate a prior successful call having left known usage in context.
+    llm._record_cost("claude", 5, 6, 0.0)
+
+    llm._trace_cli_call(
+        "claude", "hello", error=RuntimeError("boom"), usage_known=False
+    )
+
+    assert client.generations[-1].updates[-1]["usage_details"] is None
+    assert client.generations[-1].updates[-1]["level"] == "ERROR"
 
 
 def test_cli_tracing_reports_provider_metadata(monkeypatch):

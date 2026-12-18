@@ -33,6 +33,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 from contextvars import ContextVar
@@ -204,6 +205,11 @@ _langfuse_client = None
 _langfuse_client_checked = False
 _langfuse_client_warned = False
 _langfuse_client_lock = threading.Lock()
+# Monotonic deadline before which a previously failed client construction is
+# not retried, so a persistent outage cannot add construction latency to every
+# model call.
+_langfuse_client_retry_after = 0.0
+_LANGFUSE_CLIENT_RETRY_SECONDS = 60.0
 
 _cost_lock = threading.Lock()
 _last_usage: ContextVar[dict[str, int]] = ContextVar(
@@ -423,14 +429,17 @@ def _get_langfuse_client():
     LangChain, but a CLI-only install can still provide the ``langfuse`` SDK
     and therefore SDK tracing.
 
-    A missing ``langfuse`` package is cached as disabled so the import is
-    attempted once.  A transient import/construction failure is *not*
-    cached: only a successfully obtained client (or a definitively disabled
-    gate) sets ``_langfuse_client_checked``, so a transient startup failure
-    can recover on a later call instead of disabling tracing for the process
-    lifetime.
+    A missing ``langfuse`` package (or a broken install raising at import time)
+    is cached as disabled so the import is attempted once.  A transient
+    *construction* failure is not cached: only a successfully obtained client
+    (or a definitively disabled gate) sets ``_langfuse_client_checked``, so a
+    transient startup failure can recover on a later call instead of disabling
+    tracing for the process lifetime.  Construction retries are spaced by
+    ``_LANGFUSE_CLIENT_RETRY_SECONDS`` so a persistently broken SDK cannot add
+    construction latency to every invocation.
     """
     global _langfuse_client, _langfuse_client_checked, _langfuse_client_warned
+    global _langfuse_client_retry_after
     if _langfuse_client_checked:
         return _langfuse_client
     with _langfuse_client_lock:
@@ -441,11 +450,19 @@ def _get_langfuse_client():
             _langfuse_client = None
             _langfuse_client_checked = True
             return None
+        if time.monotonic() < _langfuse_client_retry_after:
+            # A recent attempt failed; skip rebuilding until the cooldown
+            # expires instead of paying construction cost on every call.
+            return None
         try:
             import langfuse as _langfuse_mod
-        except ImportError:
+        except Exception:
+            # Covers ImportError (SDK not installed) as well as a broken
+            # install raising something else at import time: both are
+            # definitive "no usable SDK" outcomes, so cache them.
             logger.warning(
-                "langfuse SDK not installed; CLI/Ollama/OpenAI tracing disabled"
+                "langfuse SDK unavailable; CLI/Ollama/OpenAI tracing disabled",
+                exc_info=True,
             )
             _langfuse_client = None
             _langfuse_client_checked = True
@@ -468,7 +485,10 @@ def _get_langfuse_client():
             # Transient (e.g. credential/network) failures must stay
             # retryable, so leave _langfuse_client_checked False here.  Warn
             # once rather than on every retry so a persistent outage cannot
-            # flood the logs.
+            # flood the logs, and back off so it cannot slow every call.
+            _langfuse_client_retry_after = (
+                time.monotonic() + _LANGFUSE_CLIENT_RETRY_SECONDS
+            )
             if not _langfuse_client_warned:
                 logger.warning(
                     "Langfuse client unavailable for CLI tracing", exc_info=True
@@ -492,6 +512,7 @@ def _trace_cli_call(
     output=None,
     error=None,
     provider: str = "cli",
+    usage_known: bool | None = None,
 ) -> None:
     """Record a non-LangChain model call as a Langfuse generation.
 
@@ -502,13 +523,18 @@ def _trace_cli_call(
 
     Token usage is only reported when the provider actually supplied it;
     unknown usage is left as ``None`` rather than presented as measured zero.
+    Callers pass ``usage_known`` explicitly so a trace cannot pick up stale
+    usage left in the context by an earlier call; when omitted (``None``) the
+    most recent recorded outcome is used.
     """
     try:
         client = _get_langfuse_client()
         if not client:
             return
+        if usage_known is None:
+            usage_known = _last_usage_known.get()
         usage_details = None
-        if _last_usage_known.get():
+        if usage_known:
             usage = get_last_usage()
             usage_details = {
                 "input": usage.get("prompt_tokens", 0),
@@ -685,7 +711,7 @@ def invoke_model(prompt: str, model: str = "claude", timeout: int = 300) -> str:
         _record_failed_call(model)
         logger.error("model CLI not found in PATH: %s", binary)
         error = FileNotFoundError(f"'{binary}' CLI not found in PATH")
-        _trace_cli_call(model, prompt, error=error)
+        _trace_cli_call(model, prompt, error=error, usage_known=False)
         raise error
 
     env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
@@ -702,7 +728,7 @@ def invoke_model(prompt: str, model: str = "claude", timeout: int = 300) -> str:
         )
     except Exception as exc:
         _record_failed_call(model)
-        _trace_cli_call(model, prompt, error=exc)
+        _trace_cli_call(model, prompt, error=exc, usage_known=False)
         raise
     if result.returncode != 0:
         _record_failed_call(model)
@@ -710,11 +736,13 @@ def invoke_model(prompt: str, model: str = "claude", timeout: int = 300) -> str:
             "model CLI failed: %s exit=%s: %s", model, result.returncode, result.stderr
         )
         error = RuntimeError(f"{model} failed: {result.stderr}")
-        _trace_cli_call(model, prompt, error=error)
+        _trace_cli_call(model, prompt, error=error, usage_known=False)
         raise error
     output = result.stdout
     text = _parse_cli_json(output, model)
-    _trace_cli_call(model, prompt, output=text)
+    # _parse_cli_json just recorded this call, so its usage flag describes
+    # exactly this invocation.
+    _trace_cli_call(model, prompt, output=text, usage_known=_last_usage_known.get())
     return text
 
 
@@ -731,7 +759,9 @@ def _invoke_openai(prompt: str, model: str, timeout: int = 300) -> str:
             "openai is required for openai: models. "
             "Install with: pip install openai",
         )
-        _trace_cli_call(model, prompt, error=error, provider="openai")
+        _trace_cli_call(
+            model, prompt, error=error, provider="openai", usage_known=False
+        )
         raise error
     openai_model = model.split(":", 1)[1]
     try:
@@ -743,7 +773,9 @@ def _invoke_openai(prompt: str, model: str, timeout: int = 300) -> str:
         )
     except Exception as exc:
         _record_failed_call(model)
-        _trace_cli_call(model, prompt, error=exc, provider="openai")
+        _trace_cli_call(
+            model, prompt, error=exc, provider="openai", usage_known=False
+        )
         _normalize_provider_exception(exc, model, timeout)
     try:
         text = ""
@@ -763,11 +795,15 @@ def _invoke_openai(prompt: str, model: str, timeout: int = 300) -> str:
             0.0,
             usage_known=usage_known,
         )
-        _trace_cli_call(model, prompt, output=text, provider="openai")
+        _trace_cli_call(
+            model, prompt, output=text, provider="openai", usage_known=usage_known
+        )
         return text
     except Exception as exc:
         _record_failed_call(model)
-        _trace_cli_call(model, prompt, error=exc, provider="openai")
+        _trace_cli_call(
+            model, prompt, error=exc, provider="openai", usage_known=False
+        )
         raise
 
 
@@ -780,9 +816,16 @@ def _invoke_ollama(prompt: str, model: str, timeout: int = 300) -> str:
     try:
         text = _invoke_ollama_request(prompt, model, timeout)
     except Exception as exc:
-        _trace_cli_call(model, prompt, error=exc, provider="ollama")
+        _trace_cli_call(
+            model, prompt, error=exc, provider="ollama", usage_known=False
+        )
         raise
-    _trace_cli_call(model, prompt, output=text, provider="ollama")
+    # _invoke_ollama_request recorded this call, so its usage flag describes
+    # exactly this invocation.
+    _trace_cli_call(
+        model, prompt, output=text, provider="ollama",
+        usage_known=_last_usage_known.get(),
+    )
     return text
 
 
