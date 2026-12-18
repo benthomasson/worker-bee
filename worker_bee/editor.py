@@ -31,7 +31,10 @@ from worker_bee.diagnostics import get_logger
 
 logger = get_logger(__name__)
 
-MAX_TURNS = 20
+# 0 means "no turn cap": the loop runs until the model finishes, the context
+# guard trips, or the operator interrupts. Callers that need a hard bound pass
+# an explicit --max-turns.
+MAX_TURNS = 0
 
 EDITOR_SYSTEM_PREFIX = """\
 You are a code editor working on a software project. You have tools to read,
@@ -294,10 +297,23 @@ def run_edit_loop(
     The task is placed in the system message so Ollama preserves it
     when evicting old messages from the context window.
 
+    ``max_turns`` caps the number of turns; ``0`` (the default) leaves the
+    loop uncapped so long multi-file refactorings are not cut short. When
+    ``num_ctx`` is supplied the context guard bounds the session as well;
+    without ``num_ctx`` there is no guard, so an uncapped session runs until
+    the model stops calling tools or the session is interrupted.
+
     ``read_only_paths`` grants read-only access to directories outside the
     workspace: read_file, grep, and glob may read beneath them, but
     write_file, edit_file, and run_command stay confined to the workspace.
+
+    A negative ``max_turns`` is rejected: only ``0`` carries the
+    "no cap" meaning, so a negative value must not silently run zero turns.
     """
+    if max_turns < 0:
+        raise ValueError(
+            f"max_turns must be >= 0 (0 means unlimited), got {max_turns}"
+        )
     session = EditSession(task=task, model=model)
     session_started = time.monotonic()
     set_workspace_root(workspace_root)
@@ -356,7 +372,7 @@ def run_edit_loop(
 
     print(f"Task: {task}", file=sys.stderr)
     print(f"Model: {model}", file=sys.stderr)
-    print(f"Max turns: {max_turns}", file=sys.stderr)
+    print(f"Max turns: {max_turns or 'unlimited'}", file=sys.stderr)
     if ctx_limit:
         print(f"Context window: {ctx_limit} tokens", file=sys.stderr)
     if verbose:
@@ -365,10 +381,15 @@ def run_edit_loop(
         print(f"Total: ~{system_tokens + messages_tokens} tokens", file=sys.stderr)
     print(f"{'='*60}", file=sys.stderr)
 
-    for turn in range(1, max_turns + 1):
+    turn = 0
+    while True:
+        turn += 1
+        if max_turns and turn > max_turns:
+            break
         session.turns_used = turn
         turn_started = time.monotonic()
-        print(f"\n--- Turn {turn}/{max_turns} ---", file=sys.stderr)
+        turn_label = f"{turn}/{max_turns}" if max_turns else str(turn)
+        print(f"\n--- Turn {turn_label} ---", file=sys.stderr)
 
         messages_tokens = _estimate_tokens(messages)
         total_est = system_tokens + messages_tokens
@@ -535,7 +556,7 @@ def run_edit_loop(
 
         _print_turn_duration(turn_started, session)
 
-    if not session.completed and session.turns_used >= max_turns:
+    if max_turns and not session.completed and session.turns_used >= max_turns:
         logger.warning("edit session stopped at max turns (%d)", max_turns)
         print(f"\n  Reached max turns ({max_turns})", file=sys.stderr)
 

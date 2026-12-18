@@ -45,7 +45,7 @@ def fix_belief(
     *,
     project_dir: str | Path | None = None,
     model: str = "ollama:qwen3.8:27b",
-    max_turns: int = 20,
+    max_turns: int = 0,
     dry_run: bool = False,
     verbose: bool = False,
     confirm: bool = False,
