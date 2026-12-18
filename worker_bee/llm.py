@@ -24,6 +24,14 @@ Cost tracking: CLI models request JSON output (--output-format json for
 Claude, -o json for Gemini) to capture token counts and costs; the API,
 Ollama, and OpenAI routes record token usage from their provider
 responses. Use get_cost_summary() to retrieve accumulated stats.
+
+Usage accounting is provider-agnostic: input/output counts are read from
+whatever shape the provider exposes (dict or SDK object, ``input_tokens`` or
+``prompt_tokens``), and Anthropic's disjoint prompt-cache counters
+(``cache_creation_input_tokens``/``cache_read_input_tokens``) are added to the
+input count on every path -- CLI JSON, LangChain metadata, and the Anthropic
+SDK. A call whose usage is missing or malformed still counts, but is flagged in
+``usage_unknown_calls`` instead of being presented as a measured zero.
 """
 
 import importlib
