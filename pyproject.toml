@@ -1,5 +1,7 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+# 77.0 is the first release that understands the SPDX `license = "MIT"` string
+# below (PEP 639), so the floor must match or wheels cannot be built.
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -12,7 +14,16 @@ requires-python = ">=3.10"
 dependencies = ["ftl-reasons==0.57.0", "prompt_toolkit"]
 
 [project.optional-dependencies]
-test = ["pytest", "pytest-cov", "tomli; python_version < '3.11'", "jsonschema>=4"]
+# ``wheel``/``setuptools>=77`` are needed because tests/test_packaging.py builds a
+# real wheel in-process; tomli backfills ``tomllib`` on the 3.10 floor.
+test = [
+    "pytest",
+    "pytest-cov",
+    "wheel",
+    "setuptools>=77.0",
+    "tomli; python_version < '3.11'",
+    "jsonschema>=4",
+]
 mcp = ["httpx>=0.27"]
 ollama = ["httpx>=0.27"]
 openai = ["openai>=1.0"]
@@ -29,6 +40,3 @@ packages = ["worker_bee"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# Make the repository root importable so tests can import shared helpers as
-# `tests.<module>` regardless of pytest's import mode or editable install.
-pythonpath = ["."]
