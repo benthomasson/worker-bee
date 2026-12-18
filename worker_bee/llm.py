@@ -755,7 +755,8 @@ def _invoke_openai(prompt: str, model: str, timeout: int = 300) -> str:
     """
     if not _HAS_OPENAI:
         _record_failed_call(model)
-        error = ImportError(
+        error = _optional_dependency_error(
+            "openai",
             "openai is required for openai: models. "
             "Install with: pip install openai",
         )

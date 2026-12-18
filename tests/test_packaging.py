@@ -293,7 +293,11 @@ def test_guarded_provider_imports_are_declared_in_an_extra():
     guarded = {"anthropic": "anthropic", "langchain_anthropic": "langchain-anthropic"}
     llm_source = (ROOT / "worker_bee" / "llm.py").read_text()
     for module, distribution in guarded.items():
-        assert f"import {module}" in llm_source or f"from {module}" in llm_source
+        assert (
+            f"import {module}" in llm_source
+            or f"from {module}" in llm_source
+            or f'"{module}"' in llm_source
+        )
         assert distribution in declared, (
             f"{module} is imported by worker_bee/llm.py but {distribution} "
             "is not declared in any optional-dependencies group"

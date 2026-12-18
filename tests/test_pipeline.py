@@ -466,7 +466,7 @@ def test_run_pipeline_isolates_issue_that_raises_during_dispatch(tmp_path):
         patch("worker_bee.pipeline.build_prompt", side_effect=lambda issue: f"prompt for {issue['belief_id']}"),
         patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch) as dispatch,
     ):
-        results = run_pipeline("brain.db", model="test", progress_file=tmp_path / "progress.json")
+        results = run_pipeline(_create_tmp_db(tmp_path), model="test", progress_file=tmp_path / "progress.json")
 
     # The raising issue becomes an error result and later issues still dispatch
     # (the raising item is retried once through the per-item fallback).
@@ -493,7 +493,7 @@ def test_run_pipeline_isolates_issue_that_fails_prompt_building(tmp_path):
         ]) as dispatch,
     ):
         results = run_pipeline(
-            "brain.db", model="test", progress_file=tmp_path / "progress.json"
+            _create_tmp_db(tmp_path), model="test", progress_file=tmp_path / "progress.json"
         )
 
     # The failing issue becomes an error result in extraction order and the
@@ -567,8 +567,9 @@ def test_prompt_build_failure_is_retried_on_resume(tmp_path):
         patch("worker_bee.pipeline.build_prompt", side_effect=fake_prompt),
         patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch),
     ):
-        first = run_pipeline("brain.db", model="test", progress_file=progress)
-        second = run_pipeline("brain.db", model="test", progress_file=progress, resume=True)
+        db = _create_tmp_db(tmp_path)
+        first = run_pipeline(db, model="test", progress_file=progress)
+        second = run_pipeline(db, model="test", progress_file=progress, resume=True)
 
     # The prompt-build failure is never checkpointed, so resuming retries it
     # while the issues that already succeeded are not dispatched again.
@@ -729,7 +730,7 @@ def test_run_pipeline_checkpoint_survives_dispatch_returning_no_result(tmp_path)
         patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch),
     ):
         results = run_pipeline(
-            "brain.db", model="test", progress_file=tmp_path / "progress.json"
+            _create_tmp_db(tmp_path), model="test", progress_file=tmp_path / "progress.json"
         )
 
     assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
@@ -764,7 +765,7 @@ def test_run_pipeline_direct_call_rejects_invalid_max_workers_in_checkpoint_mode
     ):
         with pytest.raises(ValueError, match="max_workers must be a positive integer"):
             _run_pipeline(
-                "brain.db",
+                _create_tmp_db(tmp_path),
                 model="test",
                 dry_run=False,
                 max_workers=0,
@@ -792,7 +793,7 @@ def test_run_pipeline_reports_all_issues_when_every_dispatch_fails(tmp_path):
         patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch),
     ):
         results = run_pipeline(
-            "brain.db", model="test", progress_file=tmp_path / "progress.json"
+            _create_tmp_db(tmp_path), model="test", progress_file=tmp_path / "progress.json"
         )
 
     assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]
@@ -807,7 +808,7 @@ def test_run_pipeline_returns_error_results_when_every_prompt_fails(tmp_path):
         patch("worker_bee.pipeline.dispatch_batch") as dispatch,
     ):
         results = run_pipeline(
-            "brain.db", model="test", progress_file=tmp_path / "progress.json"
+            _create_tmp_db(tmp_path), model="test", progress_file=tmp_path / "progress.json"
         )
 
     assert [r["issue"]["belief_id"] for r in results] == ["b-one", "b-two", "b-three"]

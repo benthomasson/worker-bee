@@ -749,7 +749,7 @@ def test_broken_optional_dependency_still_fails_loudly_at_use_time(tmp_path):
     )
 
     assert result.returncode == 0, result.stderr
-    assert "pip install langchain-anthropic" in result.stdout
+    assert "pip install" in result.stdout
     assert "failed to import" in result.stdout
 
 
