@@ -552,6 +552,48 @@ def test_dispatch_isolated_recovers_when_single_item_dispatch_returns_nothing():
     assert results[2][1].error is None
 
 
+def test_dispatch_isolated_rejects_invalid_max_workers():
+    from worker_bee.pipeline import _dispatch_isolated
+
+    prompts = [(ISSUES[0], "prompt for b-one")]
+    with patch("worker_bee.pipeline.dispatch_batch") as dispatch:
+        for max_workers in (0, -1, 1.5, "2", True):
+            with pytest.raises(ValueError, match="max_workers must be a positive integer"):
+                _dispatch_isolated(prompts, model="test", max_workers=max_workers)
+
+    # An invalid worker count is an input error, not a dispatch failure, so the
+    # per-item recovery must not swallow it.
+    dispatch.assert_not_called()
+
+
+def test_dispatch_isolated_propagates_memory_error():
+    from worker_bee.pipeline import _dispatch_isolated
+
+    def fake_batch(prompts, **kwargs):
+        raise MemoryError("out of memory")
+
+    prompts = [(issue, f"prompt for {issue['belief_id']}") for issue in ISSUES]
+    with patch("worker_bee.pipeline.dispatch_batch", side_effect=fake_batch):
+        with pytest.raises(MemoryError):
+            _dispatch_isolated(prompts, model="test", max_workers=1)
+
+
+def test_run_pipeline_propagates_memory_error_from_prompt_build():
+    def fake_prompt(issue, **kwargs):
+        raise MemoryError("out of memory")
+
+    with (
+        patch("worker_bee.pipeline.extract", return_value=list(ISSUES)),
+        patch("worker_bee.pipeline.filter_acceptance_gates", side_effect=lambda _db, issues, **kwargs: issues),
+        patch("worker_bee.pipeline.build_prompt", side_effect=fake_prompt),
+        patch("worker_bee.pipeline.dispatch_batch") as dispatch,
+    ):
+        with pytest.raises(MemoryError):
+            run_pipeline("brain.db", model="test", dry_run=True)
+
+    dispatch.assert_not_called()
+
+
 def test_run_pipeline_checkpoint_survives_dispatch_returning_no_result(tmp_path):
     def fake_batch(prompts, **kwargs):
         (issue, _), = prompts
@@ -573,6 +615,23 @@ def test_run_pipeline_checkpoint_survives_dispatch_returning_no_result(tmp_path)
     assert results[0]["response"].error is None
     assert "dispatch returned no result" in results[1]["response"].error
     assert results[2]["response"].error is None
+
+
+def test_run_pipeline_rejects_invalid_max_workers(tmp_path):
+    with (
+        patch("worker_bee.pipeline.extract", return_value=list(ISSUES)) as extract,
+        patch("worker_bee.pipeline.dispatch_batch") as dispatch,
+    ):
+        with pytest.raises(ValueError, match="max_workers must be a positive integer"):
+            run_pipeline(
+                "brain.db", model="test", max_workers=0,
+                progress_file=tmp_path / "progress.json",
+            )
+
+    # The worker count is validated before any work starts, so a checkpointed
+    # run (which always dispatches with max_workers=1) cannot mask it.
+    extract.assert_not_called()
+    dispatch.assert_not_called()
 
 
 def test_run_pipeline_reports_all_issues_when_every_dispatch_fails(tmp_path):

@@ -46,8 +46,15 @@ def run_pipeline(
     Failures are contained per issue: a prompt that cannot be built, or a
     dispatch that raises, becomes an error ``Response`` for that issue only.
     Completed results are returned for every other issue, in extraction order,
-    instead of the whole run aborting.
+    instead of the whole run aborting.  Out-of-memory errors are not contained;
+    they abort the run because they are a process-wide condition.  Prompt-build
+    failures are not checkpointed, so a resumed run retries the affected issues.
     """
+    # Validate the worker count up front: checkpointed runs dispatch one item at
+    # a time, so an invalid value would otherwise never reach ``dispatch_batch``
+    # and would silently pass instead of being reported to the caller.
+    if type(max_workers) is not int or max_workers <= 0:
+        raise ValueError("max_workers must be a positive integer")
     # Configure and validate the workspace before any database or checkpoint
     # filesystem access.  This keeps extraction and progress handling under the
     # same boundary as prompt source reads.
@@ -141,6 +148,10 @@ def _run_pipeline(
                 prompt = build_prompt(issue, workspace_root=workspace_root)
             else:
                 prompt = build_prompt(issue)
+        except MemoryError:
+            # Out-of-memory is a process-wide condition, not a property of this
+            # issue: isolating it would only produce more failures.
+            raise
         except Exception as exc:
             # Prompt assembly is per-issue work, so a failure on one issue must
             # not discard the prompts (or responses) built for the others.
@@ -291,23 +302,33 @@ def _dispatch_isolated(
 
     ``dispatch_batch`` already turns per-item errors into error responses. This
     wrapper additionally survives a batch layer that raises (for example a
-    custom dispatcher or an out-of-memory thread pool) and one that returns
-    fewer results than it was given, so one bad item cannot terminate the whole
-    run or silently drop the others.
+    custom dispatcher or an unexpected thread-pool failure) and one that
+    returns fewer results than it was given, so one bad item cannot terminate
+    the whole run or silently drop the others.  ``MemoryError`` is re-raised
+    rather than isolated, and an invalid ``max_workers`` is rejected up front
+    instead of being mistaken for a dispatch failure.
 
     The returned list always has one entry per prompt, in input order.  Recovery
     dispatches one item at a time (``max_workers=1``), so a batch-level failure
     costs one extra model interaction per prompt; failures that
     ``dispatch_batch`` already reports as error responses are cheaper because
-    they do not trigger recovery.  Per-item recovery failures are logged at
-    debug level here, because the caller reports the resulting error responses
-    once each at error level.
+    they do not trigger recovery.  Batch-level problems are logged as warnings
+    here and unrecovered per-item failures at debug level, because the caller
+    reports the resulting error responses once each at error level.
     """
+    # Reject invalid worker counts the same way ``dispatch_batch`` does.  Left to
+    # the batch call, the resulting error would be indistinguishable from a
+    # dispatch failure and the per-item recovery would silently "succeed".
+    if type(max_workers) is not int or max_workers <= 0:
+        raise ValueError("max_workers must be a positive integer")
     try:
         responses = dispatch_batch(prompts, model=model, max_workers=max_workers)
+    except MemoryError:
+        # Out-of-memory is process-wide; retrying per item would not help.
+        raise
     except Exception as exc:
-        logger.error(
-            "pipeline batch dispatch failed: %s: %s; retrying per item",
+        logger.warning(
+            "pipeline batch dispatch failed: %s: %s; continuing with per-item recovery",
             type(exc).__name__, exc,
         )
         responses = []
@@ -316,9 +337,9 @@ def _dispatch_isolated(
         # results of the remaining issues.
         if len(responses) == len(prompts):
             return responses
-        logger.error(
+        logger.warning(
             "pipeline batch dispatch returned %d result(s) for %d prompt(s); "
-            "redispatching the remainder per item",
+            "continuing with per-item recovery for the remainder",
             len(responses), len(prompts),
         )
         responses = list(responses)
@@ -328,6 +349,8 @@ def _dispatch_isolated(
     for item in prompts[len(results):]:
         try:
             recovered = dispatch_batch([item], model=model, max_workers=1)
+        except MemoryError:
+            raise
         except Exception as exc:
             logger.debug(
                 "pipeline per-item dispatch failed: [%s] %s: %s: %s",

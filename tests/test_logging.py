@@ -370,14 +370,72 @@ def test_run_pipeline_logs_raising_dispatch_failure_once(tmp_path, monkeypatch, 
     )
 
     # The per-item fallback must not log the same failure twice: the caller's
-    # loop is the single operator-facing report for a failed item.
-    failures = [
+    # loop is the single operator-facing report for a failed item.  Asserting on
+    # the exact message alone would miss a second, differently worded record, so
+    # count every error-level record emitted by the pipeline module.
+    errors = [
         record for record in caplog.records
-        if record.name == "worker_bee.pipeline"
-        and "pipeline dispatch failed" in record.getMessage()
+        if record.name == "worker_bee.pipeline" and record.levelno >= logging.ERROR
     ]
-    assert len(failures) == 1
-    assert "provider down" in failures[0].getMessage()
+    assert [record.getMessage() for record in errors] == [
+        "pipeline dispatch failed: [gated] b-one: RuntimeError: provider down"
+    ]
+    assert "provider down" in errors[0].getMessage()
+    # The batch-level recovery must still be visible to diagnostics, but at a
+    # level that does not compete with the operator-facing error report.
+    warnings = [
+        record for record in caplog.records
+        if record.name == "worker_bee.pipeline" and record.levelno == logging.WARNING
+    ]
+    assert any(
+        "pipeline batch dispatch failed" in record.getMessage() for record in warnings
+    )
+
+
+def test_run_pipeline_logs_one_error_per_failed_item_without_checkpoint(
+    monkeypatch, caplog
+):
+    import logging
+
+    from worker_bee import pipeline
+
+    issues = [
+        {"type": "gated", "belief_id": "b-one", "source": "docs/one.md"},
+        {"type": "gated", "belief_id": "b-two", "source": "docs/two.md"},
+    ]
+
+    def boom(prompts, **_kwargs):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(pipeline, "extract", lambda *_args, **_kwargs: [dict(i) for i in issues])
+    monkeypatch.setattr(
+        pipeline, "filter_acceptance_gates",
+        lambda _db, extracted, **_kwargs: [dict(i) for i in extracted],
+    )
+    monkeypatch.setattr(pipeline, "build_prompt", lambda *_args, **_kwargs: "a prompt")
+    monkeypatch.setattr(pipeline, "dispatch_batch", boom)
+    caplog.set_level(logging.INFO, logger="worker_bee.pipeline")
+
+    # No checkpoint: both prompts go out in one batch, which raises.
+    results = pipeline._run_pipeline(
+        "brain.db", model="fake:model", dry_run=False, max_workers=1,
+        progress_file=None, resume=False,
+        require_reviewed=False, require_verified=False,
+    )
+
+    assert [result["response"].error for result in results] == [
+        "RuntimeError: provider down", "RuntimeError: provider down"
+    ]
+    # One error record per failed item: the batch-level report is a warning, so
+    # it cannot be mistaken for a second failure report.
+    errors = [
+        record for record in caplog.records
+        if record.name == "worker_bee.pipeline" and record.levelno >= logging.ERROR
+    ]
+    assert [record.getMessage() for record in errors] == [
+        "pipeline dispatch failed: [gated] b-one: RuntimeError: provider down",
+        "pipeline dispatch failed: [gated] b-two: RuntimeError: provider down",
+    ]
 
 
 def test_execute_tool_logs_call_and_failure(tmp_path):
