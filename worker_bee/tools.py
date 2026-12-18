@@ -26,13 +26,27 @@ from worker_bee.diagnostics import get_logger
 logger = get_logger(__name__)
 
 
+# Safety cap for read_file when the caller does not pass an explicit ``limit``.
+# Without it a single read of a multi-megabyte file would dump an unbounded
+# amount of text into the agent loop's context window.  It is only a default:
+# callers page past it with ``offset`` or override it with an explicit ``limit``.
+DEFAULT_MAX_READ_LINES = 2000
+
+# Backwards-compatible alias.  The constant used to be named ``MAX_READ_LINES``;
+# keep that name importable so external users of the module do not break.  It
+# now tracks the default cap, which is the only limit ``read_file`` applies on
+# its own.
+MAX_READ_LINES = DEFAULT_MAX_READ_LINES
+
+
 TOOLS = [
     {
         "name": "read_file",
         "description": (
-            "Read the contents of a file. For large files, use offset and limit "
-            "to read specific line ranges. Files over 500 lines are automatically "
-            "truncated — use offset/limit to read further."
+            "Read the contents of a file. By default the complete file is "
+            f"returned, up to a {DEFAULT_MAX_READ_LINES}-line safety cap. For "
+            "very large files, use offset and limit to page through a specific "
+            "line range."
         ),
         "input_schema": {
             "type": "object",
@@ -47,7 +61,12 @@ TOOLS = [
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of lines to read (default: 500)",
+                    "minimum": 1,
+                    "description": (
+                        f"Maximum number of lines to read (default: "
+                        f"{DEFAULT_MAX_READ_LINES}-line safety cap; must be a "
+                        f"positive integer)"
+                    ),
                 },
             },
             "required": ["path"],
@@ -549,8 +568,6 @@ BELIEF_TOOLS = [
 ]
 
 
-MAX_READ_LINES = 500
-
 DEFAULT_NOTES_PATH = ".worker-bee/notes.jsonl"
 MAX_PERSISTENT_NOTES = 100  # cap the persisted note history; oldest are rotated out
 
@@ -898,11 +915,17 @@ class NoteStore:
 
 
 class BeliefStore:
-    """Configuration for the layered belief store: local brain over hive.
+    """Handle on the layered belief databases.
 
-    The class holds the layer paths and the ID-conflict/presence helpers; the
-    tool functions read the union of both layers and write to the local layer
-    only. ID conflicts between layers are errors — no silent shadowing.
+    Holds the local (writable) brain path and the shared, read-only hive path,
+    and answers path and existence/conflict questions about them.  Reads union
+    both layers; writes go to the local layer only.  ID conflicts between the
+    layers are rejected at construction — no silent shadowing.
+
+    Construction is not side-effect free: ``_ensure_db`` creates the local
+    schema when the database is missing (via ``reasons.api.init_db``) or opens
+    and closes it to confirm it is usable (via ``reasons.storage.Storage``),
+    and ``_check_id_conflicts`` reads both layers when both are configured.
     """
 
     def __init__(self, local_path: str | None = None, hive_path: str | None = None):
@@ -1646,6 +1669,10 @@ def _delete_note(name: str) -> str:
 
 
 def _read_file(path, offset=None, limit=None):
+    # ``limit=0`` used to fall back to the (former) default window; treat any
+    # non-positive limit as caller error instead of silently meaning "no limit".
+    if limit is not None and limit <= 0:
+        return f"Error reading file: limit must be a positive integer (got {limit})"
     try:
         path = _workspace_path(path)
         with _open_file_for_read(path) as f:
@@ -1655,7 +1682,11 @@ def _read_file(path, offset=None, limit=None):
 
     total = len(lines)
     start = max(0, (offset or 1) - 1)
-    max_lines = limit or MAX_READ_LINES
+    # An explicit ``limit`` windows the read; otherwise the whole file is
+    # returned, bounded only by the default safety cap so a very large file
+    # cannot dump an unbounded amount of text into the agent loop.
+    capped = limit is None
+    max_lines = DEFAULT_MAX_READ_LINES if capped else limit
 
     selected = lines[start:start + max_lines]
     numbered = []
@@ -1670,6 +1701,11 @@ def _read_file(path, offset=None, limit=None):
             f"Use offset={start + len(selected) + 1} to continue reading. "
             f"Total: {total} lines.)"
         )
+        if capped:
+            result += (
+                f"\n(Default safety cap reached at {DEFAULT_MAX_READ_LINES} lines "
+                f"per read. Pass an explicit limit to read more at once.)"
+            )
 
     return result
 

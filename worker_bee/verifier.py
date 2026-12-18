@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from worker_bee.tracer import trace_belief
+from worker_bee.tools import DEFAULT_MAX_READ_LINES
 from worker_bee.diagnostics import get_logger
 
 logger = get_logger(__name__)
@@ -52,6 +53,10 @@ Rules:
   not just that it sounds plausible.
 - Read the actual implementation files. Do not guess based on file names alone.
 - Quote specific lines, function signatures, or patterns as evidence.
+- Keep the context small: read_file returns up to {max_read_lines} lines by
+  default, so prefer grep and pass an explicit limit (for example limit=200)
+  with offset to page through the parts you actually need instead of dumping
+  whole large files into this limited context window.
 - If the belief claims something is missing (no validation, no locking, etc.),
   search thoroughly before concluding it really is missing.
 - Your comment should trace your investigation: which files you read,
@@ -62,9 +67,10 @@ READ_ONLY_TOOLS = [
     {
         "name": "read_file",
         "description": (
-            "Read the contents of a file. For large files, use offset and limit "
-            "to read specific line ranges. Files over 500 lines are automatically "
-            "truncated — use offset/limit to read further."
+            "Read the contents of a file. By default the complete file is "
+            f"returned, up to a {DEFAULT_MAX_READ_LINES}-line safety cap. For "
+            "very large files, use offset and limit to page through a specific "
+            "line range."
         ),
         "input_schema": {
             "type": "object",
@@ -79,7 +85,12 @@ READ_ONLY_TOOLS = [
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of lines to read (default: 500)",
+                    "minimum": 1,
+                    "description": (
+                        f"Maximum number of lines to read (default: "
+                        f"{DEFAULT_MAX_READ_LINES}-line safety cap; must be a "
+                        f"positive integer)"
+                    ),
                 },
             },
             "required": ["path"],
@@ -281,6 +292,7 @@ def verify_belief(
         belief_text=trace.belief_text,
         summary=summary,
         initial_hints=hints,
+        max_read_lines=DEFAULT_MAX_READ_LINES,
     )
 
     if dry_run:

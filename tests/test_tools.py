@@ -427,6 +427,187 @@ def test_read_file_does_not_follow_symlinked_file_inside_workspace(tmp_path):
     assert "Error reading file" in result
 
 
+def _serve_lines(monkeypatch, count):
+    """Serve ``count`` numbered lines for any read_file call.
+
+    The descriptor-pinned opener is bypassed so these tests exercise the
+    offset/limit selection logic rather than the sandbox filesystem layer.
+    """
+    import io
+
+    text = "".join(f"line {i}\n" for i in range(1, count + 1))
+    monkeypatch.setattr(
+        tools,
+        "_open_file_for_read",
+        lambda path, **kwargs: io.StringIO(text),
+    )
+
+
+def test_read_file_returns_entire_file_without_implicit_truncation(tmp_path, monkeypatch):
+    tools.set_workspace_root(tmp_path)
+    (tmp_path / "big.txt").write_text("")
+    _serve_lines(monkeypatch, 1200)
+
+    result = tools.execute_tool("read_file", {"path": "big.txt"})
+
+    assert "more lines" not in result
+    assert "1200\tline 1200" in result
+    assert len(str(result).splitlines()) == 1200
+
+
+def test_read_file_default_read_is_bounded_by_safety_cap(tmp_path, monkeypatch):
+    """An omitted ``limit`` must not dump an arbitrarily large file."""
+    tools.set_workspace_root(tmp_path)
+    (tmp_path / "huge.txt").write_text("")
+    total = tools.DEFAULT_MAX_READ_LINES + 500
+    _serve_lines(monkeypatch, total)
+
+    result = tools.execute_tool("read_file", {"path": "huge.txt"})
+
+    assert f"{tools.DEFAULT_MAX_READ_LINES}\tline {tools.DEFAULT_MAX_READ_LINES}" in result
+    assert f"line {tools.DEFAULT_MAX_READ_LINES + 1}" not in result
+    assert f"500 more lines" in result
+    assert f"Use offset={tools.DEFAULT_MAX_READ_LINES + 1}" in result
+    assert "safety cap" in result.lower()
+
+
+def test_read_file_explicit_limit_may_exceed_the_default_cap(tmp_path, monkeypatch):
+    """The cap is only a default: an explicit limit overrides it."""
+    tools.set_workspace_root(tmp_path)
+    (tmp_path / "huge.txt").write_text("")
+    total = tools.DEFAULT_MAX_READ_LINES + 500
+    _serve_lines(monkeypatch, total)
+
+    result = tools.execute_tool("read_file", {"path": "huge.txt", "limit": total})
+
+    assert "more lines" not in result
+    assert "safety cap" not in result.lower()
+    assert f"{total}\tline {total}" in result
+
+
+def test_read_file_rejects_non_positive_limit(tmp_path, monkeypatch):
+    """``limit=0`` must be an error rather than silently meaning "no limit"."""
+    tools.set_workspace_root(tmp_path)
+    (tmp_path / "small.txt").write_text("")
+    _serve_lines(monkeypatch, 20)
+
+    for limit in (0, -3):
+        result = tools.execute_tool("read_file", {"path": "small.txt", "limit": limit})
+
+        assert result.ok is False
+        assert "at least 1" in result
+        assert "line 1" not in result
+
+
+def test_read_file_handler_also_rejects_non_positive_limit(tmp_path, monkeypatch):
+    """The handler enforces the same rule for callers that bypass schema validation."""
+    tools.set_workspace_root(tmp_path)
+    (tmp_path / "small.txt").write_text("")
+    _serve_lines(monkeypatch, 20)
+
+    for limit in (0, -3):
+        result = tools._read_file("small.txt", limit=limit)
+
+        assert "limit must be a positive integer" in result
+        assert "line 1" not in result
+
+
+def test_read_file_limit_schema_declares_a_positive_minimum():
+    """The advertised schema must reject non-positive limits, not just the handler."""
+    for manifest in (tools.TOOLS, _verifier_manifest()):
+        schema = next(t for t in manifest if t["name"] == "read_file")
+        limit = schema["input_schema"]["properties"]["limit"]
+
+        assert limit["minimum"] == 1
+
+
+def test_read_file_rejects_non_positive_limit_before_touching_the_filesystem(tmp_path, monkeypatch):
+    """An invalid ``limit`` must be reported even when the path is unusable."""
+    tools.set_workspace_root(tmp_path)
+
+    result = tools.execute_tool(
+        "read_file", {"path": "does-not-exist.txt", "limit": 0}
+    )
+
+    assert result.ok is False
+    assert "at least 1" in result
+    assert "does-not-exist.txt" not in result
+
+
+def test_read_file_explicit_limit_still_truncates_with_continuation(tmp_path, monkeypatch):
+    tools.set_workspace_root(tmp_path)
+    (tmp_path / "small.txt").write_text("")
+    _serve_lines(monkeypatch, 20)
+
+    result = tools.execute_tool("read_file", {"path": "small.txt", "limit": 5})
+
+    assert "1\tline 1" in result
+    assert "5\tline 5" in result
+    assert "6\tline 6" not in result
+    assert "15 more lines" in result
+    assert "Use offset=6" in result
+
+
+def test_read_file_offset_starts_where_requested(tmp_path, monkeypatch):
+    tools.set_workspace_root(tmp_path)
+    (tmp_path / "medium.txt").write_text("")
+    _serve_lines(monkeypatch, 700)
+
+    result = tools.execute_tool("read_file", {"path": "medium.txt", "offset": 600})
+
+    assert "599\tline 599" not in result
+    assert "600\tline 600" in result
+    assert "700\tline 700" in result
+    assert "more lines" not in result
+
+
+def test_read_file_offset_is_applied_before_the_default_cap(tmp_path, monkeypatch):
+    """The safety cap limits the window size, not the start of the window."""
+    tools.set_workspace_root(tmp_path)
+    (tmp_path / "huge.txt").write_text("")
+    total = tools.DEFAULT_MAX_READ_LINES + 100
+    _serve_lines(monkeypatch, total)
+
+    result = tools.execute_tool("read_file", {"path": "huge.txt", "offset": 51})
+
+    assert "50\tline 50" not in result
+    assert "51\tline 51" in result
+    last = 50 + tools.DEFAULT_MAX_READ_LINES
+    assert f"{last}\tline {last}" in result
+    assert f"line {last + 1}" not in result
+    assert "50 more lines" in result
+    assert f"Use offset={last + 1}" in result
+    assert "safety cap" in result.lower()
+
+
+def test_legacy_max_read_lines_name_still_resolves():
+    """``MAX_READ_LINES`` was renamed; the old name must keep working."""
+    assert tools.MAX_READ_LINES == tools.DEFAULT_MAX_READ_LINES
+
+
+def _verifier_manifest():
+    from worker_bee import verifier
+
+    return verifier.READ_ONLY_TOOLS
+
+
+def test_read_file_schema_matches_verifier_read_only_tools():
+    """The verifier duplicates the schema; the copies must not drift."""
+    def read_file_schema(manifest):
+        return next(t for t in manifest if t["name"] == "read_file")
+
+    assert read_file_schema(_verifier_manifest()) == read_file_schema(tools.TOOLS)
+
+
+def test_verifier_read_only_tools_do_not_drift_from_shared_tools():
+    """Every tool the verifier re-advertises must match the shared definition."""
+    shared = {tool["name"]: tool for tool in tools.TOOLS}
+
+    for tool in _verifier_manifest():
+        assert tool["name"] in shared, tool["name"]
+        assert tool == shared[tool["name"]], tool["name"]
+
+
 def test_edit_file_does_not_follow_symlinked_file_inside_workspace(tmp_path):
     tools.set_workspace_root(tmp_path)
     target = tmp_path / "target.txt"
