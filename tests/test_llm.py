@@ -314,6 +314,22 @@ def test_cli_invalid_cache_usage_is_unknown():
     assert summary["output_tokens"] == 3
 
 
+def test_cli_null_cache_usage_keeps_usage_known():
+    llm.reset_cost_tracker()
+
+    llm._parse_cli_json(
+        '{"result":"ok","usage":{"input_tokens":2,"output_tokens":3,'
+        '"cache_read_input_tokens":null,"cache_creation_input_tokens":null}}',
+        "claude",
+    )
+
+    summary = llm.get_cost_summary()
+    assert summary["calls"] == 1
+    assert summary["usage_unknown_calls"] == 0
+    assert summary["input_tokens"] == 2
+    assert summary["output_tokens"] == 3
+
+
 def test_api_invalid_usage_is_unknown(monkeypatch):
     class FakeLLM:
         def invoke(self, prompt, config):
@@ -460,16 +476,114 @@ def test_anthropic_usage_includes_cache_tokens():
     assert (input_tokens, output_tokens, usage_known) == (310, 4, True)
 
 
-def test_anthropic_usage_includes_langchain_cache_details():
+def test_anthropic_usage_ignores_langchain_cache_breakdown():
+    # ``input_token_details`` is a breakdown of ``input_tokens`` in LangChain's
+    # UsageMetadata contract, so adding it would double count cached tokens.
     input_tokens, output_tokens, usage_known = llm._anthropic_usage({
         "input_tokens": 10,
         "output_tokens": 4,
         "input_token_details": {"cache_read": 7, "cache_creation": 3},
     })
-    assert (input_tokens, output_tokens, usage_known) == (20, 4, True)
+    assert (input_tokens, output_tokens, usage_known) == (10, 4, True)
 
 
-def test_api_usage_metadata_cache_details_are_not_dropped(monkeypatch):
+def test_anthropic_usage_sdk_object_with_none_cache_fields_is_known():
+    # Raw Anthropic SDK ``Usage`` objects expose cache counters as ``None`` when
+    # prompt caching is inactive; that must not mark the call unknown.
+    usage = SimpleNamespace(
+        input_tokens=12,
+        output_tokens=5,
+        cache_creation_input_tokens=None,
+        cache_read_input_tokens=None,
+    )
+    assert llm._anthropic_usage(usage) == (12, 5, True)
+
+    usage = SimpleNamespace(
+        input_tokens=12,
+        output_tokens=5,
+        cache_creation_input_tokens=8,
+        cache_read_input_tokens=None,
+    )
+    assert llm._anthropic_usage(usage) == (20, 5, True)
+
+
+def test_anthropic_provider_sdk_usage_without_cache_is_known():
+    provider = object.__new__(llm._AnthropicProvider)
+    provider.model = "claude-test"
+    provider.client = SimpleNamespace(
+        messages=SimpleNamespace(
+            create=lambda **kwargs: SimpleNamespace(
+                usage=SimpleNamespace(
+                    input_tokens=9,
+                    output_tokens=2,
+                    cache_creation_input_tokens=None,
+                    cache_read_input_tokens=None,
+                )
+            )
+        )
+    )
+    llm.reset_cost_tracker()
+
+    provider.send([], "", [])
+    summary = llm.get_cost_summary()
+    assert summary["calls"] == 1
+    assert summary["usage_unknown_calls"] == 0
+    assert summary["input_tokens"] == 9
+    assert summary["output_tokens"] == 2
+
+
+def test_real_anthropic_sdk_usage_without_cache_is_known():
+    """Use the installed SDK's Usage model, whose cache fields default to None."""
+    anthropic = pytest.importorskip("anthropic")
+
+    usage = anthropic.types.Usage(input_tokens=12, output_tokens=5)
+    cache_fields = (
+        usage.cache_creation_input_tokens,
+        usage.cache_read_input_tokens,
+    )
+    assert cache_fields == (None, None)
+    assert llm._anthropic_usage(usage) == (12, 5, True)
+
+
+def test_real_anthropic_sdk_usage_with_cache_is_known_and_added():
+    anthropic = pytest.importorskip("anthropic")
+
+    usage = anthropic.types.Usage(
+        input_tokens=12,
+        output_tokens=5,
+        cache_creation_input_tokens=4,
+        cache_read_input_tokens=6,
+    )
+    assert llm._anthropic_usage(usage) == (22, 5, True)
+
+
+def test_langchain_usage_adds_disjoint_cache_counters():
+    # langchain-anthropic surfaces the raw Anthropic usage payload, where the
+    # cache counters are disjoint from ``input_tokens``.
+    response = SimpleNamespace(
+        response_metadata={
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 4,
+                "cache_read_input_tokens": 7,
+            }
+        }
+    )
+    assert llm._langchain_usage(response) == (17, 4)
+
+
+def test_langchain_usage_does_not_double_count_breakdown_details():
+    response = SimpleNamespace(
+        usage_metadata={
+            "input_tokens": 10,
+            "output_tokens": 4,
+            "input_token_details": {"cache_read": 7},
+        }
+    )
+    assert llm._langchain_usage(response) == (10, 4)
+
+
+def test_api_usage_metadata_cache_details_are_not_double_counted(monkeypatch):
     class FakeLLM:
         def invoke(self, prompt, config):
             return SimpleNamespace(
@@ -487,7 +601,7 @@ def test_api_usage_metadata_cache_details_are_not_dropped(monkeypatch):
 
     assert llm._invoke_api("hello", "api:test") == "ok"
     summary = llm.get_cost_summary()
-    assert summary["input_tokens"] == 17
+    assert summary["input_tokens"] == 10
     assert summary["output_tokens"] == 4
     assert summary["usage_unknown_calls"] == 0
 
@@ -559,6 +673,32 @@ def test_record_cost_ignores_malformed_cost():
 
     summary = llm.get_cost_summary()
     assert summary["total_cost_usd"] == 0.0
+    assert summary["input_tokens"] == 1
+    assert summary["output_tokens"] == 2
+
+
+@pytest.mark.parametrize("value", [0.0, 0, 1.5])
+def test_valid_cost_accepts_non_negative_numbers(value):
+    assert llm._valid_cost(value) is True
+
+
+@pytest.mark.parametrize(
+    "value",
+    [float("nan"), float("inf"), float("-inf"), -1, -0.5, True, False, None, "1.0", [1]],
+)
+def test_valid_cost_rejects_non_finite_negative_and_non_numeric(value):
+    assert llm._valid_cost(value) is False
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -2.5])
+def test_record_cost_normalizes_non_finite_and_negative_cost(value):
+    llm.reset_cost_tracker()
+
+    llm._record_cost("bad", 1, 2, value)
+
+    summary = llm.get_cost_summary()
+    assert summary["total_cost_usd"] == 0.0
+    assert summary["calls"] == 1
     assert summary["input_tokens"] == 1
     assert summary["output_tokens"] == 2
 
