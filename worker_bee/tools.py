@@ -22,7 +22,7 @@ from pathlib import Path
 
 from worker_bee.workspace import get_workspace_root, set_workspace_root as _configure_workspace_root
 from worker_bee.diagnostics import get_logger
-from worker_bee.schema import check_schema_version
+from worker_bee.schema import check_connection_schema_version
 
 logger = get_logger(__name__)
 
@@ -734,9 +734,13 @@ class BeliefStore:
     @staticmethod
     def _get_ids(db_path: str) -> set[str]:
         import sqlite3
-        check_schema_version(db_path)
         conn = sqlite3.connect(db_path)
         try:
+            # The guard runs before the query and raises SchemaVersionError (not
+            # OperationalError), so an unsupported schema fails loudly instead of
+            # degrading to an empty id set -- which would silently allow the same
+            # id in both the local and the hive layer.
+            check_connection_schema_version(conn, db_path)
             return {r[0] for r in conn.execute("SELECT id FROM nodes").fetchall()}
         except sqlite3.OperationalError:
             return set()
@@ -778,20 +782,28 @@ class BeliefStore:
         if not self.hive_path:
             return False
         import sqlite3
-        check_schema_version(self.hive_path)
         conn = sqlite3.connect(self.hive_path)
-        row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
-        conn.close()
+        try:
+            check_connection_schema_version(conn, self.hive_path)
+            row = conn.execute(
+                "SELECT 1 FROM nodes WHERE id = ?", (belief_id,)
+            ).fetchone()
+        finally:
+            conn.close()
         return row is not None
 
     def id_exists_in_local(self, belief_id: str) -> bool:
         if not self.local_path:
             return False
         import sqlite3
-        check_schema_version(self.local_path)
         conn = sqlite3.connect(self.local_path)
-        row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
-        conn.close()
+        try:
+            check_connection_schema_version(conn, self.local_path)
+            row = conn.execute(
+                "SELECT 1 FROM nodes WHERE id = ?", (belief_id,)
+            ).fetchone()
+        finally:
+            conn.close()
         return row is not None
 
 
@@ -1043,6 +1055,14 @@ def set_belief_db(db_path: str | None, brain_path: str | None = None) -> None:
 
     If only db_path is given and no brain_path, db_path is used as
     both the hive and the writable layer (backwards compatible).
+
+    When both layers are configured the id-conflict check reads each layer, so
+    a database whose schema worker-bee cannot read raises
+    :class:`worker_bee.schema.SchemaVersionError` here rather than later.  That
+    exception is intentionally loud: callers that run untrusted work
+    (``tools.execute_tool`` for tool calls, ``cli.main`` for the command line)
+    already render it as an error instead of a traceback, and a session must not
+    start against a belief store it does not understand.
     """
     global _belief_store
     if brain_path:
