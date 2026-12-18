@@ -686,9 +686,8 @@ def test_openai_usage_accepts_prompt_completion_field_names(monkeypatch):
             )
 
     monkeypatch.setattr(llm, "_HAS_OPENAI", True)
-    monkeypatch.setattr(
-        llm._openai_mod, "OpenAI", lambda: SimpleNamespace(responses=FakeResponses())
-    )
+    fake_mod = SimpleNamespace(OpenAI=lambda: SimpleNamespace(responses=FakeResponses()))
+    monkeypatch.setattr(llm, "_openai_mod", fake_mod)
     llm.reset_cost_tracker()
 
     assert llm._invoke_openai("hello", "openai:test") == ""
