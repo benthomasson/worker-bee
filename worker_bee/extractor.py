@@ -209,7 +209,7 @@ def access_paths(
     if "unreviewed" in selected:
         plans["unreviewed"] = (FIND_UNREVIEWED_SQL, ())
 
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite_utils.connect(db_path, read_only=True)
     try:
         observed = {
             name: explain_query_plan(conn, sql, params)

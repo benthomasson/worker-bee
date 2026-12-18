@@ -453,8 +453,9 @@ def test_extractor_reads_close_their_connection_even_when_a_row_is_malformed(
 
     monkeypatch.setattr(extractor.sqlite_utils, "connect", tracking_connect)
 
-    with pytest.raises(json.JSONDecodeError):
-        extractor._find_gated(str(belief_db))
+    # Malformed JSON is logged as a warning and the row is skipped (not raised).
+    result = extractor._find_gated(str(belief_db))
+    assert result == []
 
     assert len(entities) == 1
     # A closed sqlite3 connection raises on use; an open one does not.
