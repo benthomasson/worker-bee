@@ -210,10 +210,6 @@ def test_run_command_rejects_paths_outside_workspace(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="child Landlock is Linux-only")
-@pytest.mark.skipif(
-    shutil.which("pytest") is None or not os.access(shutil.which("pytest") or "", os.X_OK),
-    reason="pytest binary not on PATH or not executable",
-)
 def test_run_command_child_is_confined_to_workspace(tmp_path):
     tools.set_workspace_root(tmp_path)
     outside = tmp_path.parent / "child-escape.txt"
@@ -224,7 +220,7 @@ def test_run_command_child_is_confined_to_workspace(tmp_path):
         "    (Path(__file__).parent.parent / 'child-escape.txt').write_text('nope')\n"
     )
     result = tools.execute_tool(
-        "run_command", {"command": "pytest -q child_escape_test.py"}
+        "run_command", {"command": "python -m pytest -q child_escape_test.py"}
     )
     assert "1 failed" in result
     assert (tmp_path / "inside.txt").read_text() == "ok"
