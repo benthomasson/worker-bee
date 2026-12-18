@@ -898,12 +898,11 @@ class NoteStore:
 
 
 class BeliefStore:
-    """Layered belief configuration and ID bookkeeping.
+    """Configuration for the layered belief store: local brain over hive.
 
-    Holds the local brain and hive database paths. Read/write operations live
-    in the belief tool helpers (``_search_beliefs``, ``_show_belief``, …),
-    which union both layers for reads and write to the local layer only. ID
-    conflicts between layers are errors — no silent shadowing.
+    The class holds the layer paths and the ID-conflict/presence helpers; the
+    tool functions read the union of both layers and write to the local layer
+    only. ID conflicts between layers are errors — no silent shadowing.
     """
 
     def __init__(self, local_path: str | None = None, hive_path: str | None = None):
@@ -1291,8 +1290,10 @@ class ToolResult(str):
     """String-compatible tool output with explicit execution status.
 
     The string value remains the rendering sent to the model and preserves the
-    existing public contract.  ``error`` is derived at this boundary only for
-    legacy helpers that still render failures as ``Error: ...`` text.
+    existing public contract.  ``ok`` is the explicit success flag callers
+    branch on (e.g. ``execute_tool`` returns ``ok=False`` for validation
+    rejections and tool failures).  ``error`` is derived at this boundary only
+    for legacy helpers that still render failures as ``Error: ...`` text.
     """
 
     def __new__(cls, text: str, *, ok: bool = True) -> "ToolResult":
@@ -1494,10 +1495,17 @@ def _validate_tool_input(name: str, tool_input: object) -> str | None:
     return validate_tool_input(name, tool_input)
 
 
-def execute_tool(name: str, tool_input: object) -> ToolResult:
-    """Validate and execute a tool with an explicitly classified result."""
+def execute_tool(name: str, tool_input: object,
+                 schema: dict | None = None) -> ToolResult:
+    """Validate and execute a tool with an explicitly classified result.
+
+    ``schema`` is the schema the caller advertised to the provider for this
+    session.  When supplied it is the *only* schema applied, so an advertised
+    schema that is broader than the registry's cannot be narrowed behind the
+    caller's back.  When it is ``None`` the registry schema is used.
+    """
     try:
-        validation_error = validate_tool_input(name, tool_input)
+        validation_error = validate_tool_input(name, tool_input, schema)
         if validation_error:
             logger.warning("tool input rejected: %s: %s", name, validation_error)
             return ToolResult(

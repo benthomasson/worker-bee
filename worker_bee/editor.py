@@ -352,30 +352,37 @@ def run_edit_loop(
     elif get_mcp_store():
         tools.extend(BELIEF_TOOLS)
 
-    # Validate every model-supplied tool input against the exact schema that
-    # was advertised to the provider for this session before dispatching it.
-    # Without this gate a malformed call would reach the tool implementation
-    # (or, for custom_tools, skip validation entirely).
+    # Validate model-supplied tool input against the exact schema that was
+    # advertised to the provider for this session before dispatching it, so a
+    # malformed call cannot reach a tool implementation (or, in the
+    # custom_tools case, skip validation entirely).  This gate covers the calls
+    # dispatched through execute_tool; the session-memory helpers (list_memory,
+    # retrieve_memory, write_note) and ask_user_question are handled inline in
+    # the tool loop below and never reach it.
     advertised_schemas = {
         tool["name"]: tool.get("input_schema") for tool in tools
     }
 
     def call_tool(name: str, tool_input: object) -> ToolResult:
         schema = advertised_schemas.get(name)
-        if schema is not None:
-            try:
-                validation_error = validate_tool_input(name, tool_input, schema)
-            except Exception:
-                # A malformed advertised schema must not abort the session;
-                # execute_tool still applies the registry schema.
-                logger.exception("schema validation failed: %s", name)
-                validation_error = None
-            if validation_error:
-                logger.warning("tool input rejected: %s: %s", name, validation_error)
-                return ToolResult(
-                    f"Invalid input for tool '{name}': {validation_error}", ok=False
-                )
-        return execute_tool(name, tool_input)
+        if schema is None:
+            return execute_tool(name, tool_input)
+        try:
+            validation_error = validate_tool_input(name, tool_input, schema)
+        except Exception:
+            # A malformed advertised schema must not abort the session; fall
+            # back to execute_tool's own registry-schema validation.
+            logger.exception("schema validation failed: %s", name)
+            return execute_tool(name, tool_input)
+        if validation_error:
+            logger.warning("tool input rejected: %s: %s", name, validation_error)
+            return ToolResult(
+                f"Invalid input for tool '{name}': {validation_error}", ok=False
+            )
+        # Pass the advertised schema on so it is the single schema applied: the
+        # registry schema stays authoritative only for calls that arrive
+        # without an advertised schema.
+        return execute_tool(name, tool_input, schema)
 
     ctx_limit = num_ctx or 0
     ctx_warn_threshold = int(ctx_limit * ctx_limit_pct) if ctx_limit and ctx_limit_pct else 0

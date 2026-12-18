@@ -77,6 +77,40 @@ def test_validate_tool_input_accepts_explicit_schema():
     )
 
 
+def test_execute_tool_validates_against_explicit_schema(tmp_path):
+    """An explicit schema is the only schema applied, even for a registry tool.
+
+    A caller that advertised a looser schema must not have the call rejected by
+    the registry schema behind its back.
+    """
+    tools.set_workspace_root(tmp_path)
+    loose = {"type": "object", "properties": {}}
+
+    # The registry schema requires "path", the explicit one does not: the call
+    # reaches the implementation instead of being rejected as invalid input.
+    result = tools.execute_tool("read_file", {}, schema=loose)
+    assert "Invalid input for tool" not in result
+    assert result.ok is False  # the tool itself ran and reported the failure
+
+    # Without an explicit schema the registry contract still applies.
+    registry_result = tools.execute_tool("read_file", {})
+    assert "missing required field(s): path" in registry_result
+
+    # The explicit schema is still enforced.
+    rejected = tools.execute_tool("read_file", {"path": 42}, schema=loose)
+    assert "Invalid input for tool" not in rejected  # loose schema has no types
+    strict = {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+    }
+    rejected = tools.execute_tool("read_file", {"path": 42}, schema=strict)
+    assert rejected.ok is False
+    assert "field 'path' must be string" in rejected
+    accepted = tools.execute_tool("read_file", {"path": "notes.txt"}, schema=strict)
+    assert "Invalid input for tool" not in accepted
+
+
 def test_all_advertised_tool_schemas_validate_required_fields_and_types():
     for tool in tools.TOOLS + tools.CHAT_TOOLS + tools.BELIEF_TOOLS:
         schema = tool["input_schema"]
