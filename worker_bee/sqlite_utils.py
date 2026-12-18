@@ -1,8 +1,8 @@
 """Shared SQLite connection setup for the belief databases.
 
 Several CLI invocations may work on the same belief database at once, so every
-connection this package opens is configured for multi-process safety before it
-is used:
+*read-write* connection this package opens is configured for multi-process
+safety before it is used:
 
 * ``PRAGMA journal_mode = WAL`` lets a reader proceed while another process
   holds a write transaction, instead of blocking (or failing) for the whole
@@ -13,21 +13,36 @@ is used:
   pairing with WAL, since the write-ahead log makes a per-commit fsync of the
   main database redundant.
 
-The pragmas are applied with ``PRAGMA`` statements rather than by opening with
-``file:...?mode=ro`` URIs so that read-only hive databases keep working.  A
-database backed by a read-only file cannot record a journal-mode change, so
-failures to apply a pragma are logged and ignored: a read-only reader is still
-perfectly usable, and WAL (when it can be set at all) is a persistent property
-of the database file, so the first read-write connection normally wins.  For
-the same reason a caller that only reads the shared hive passes
-``read_only=True``, which applies the busy timeout but leaves the journal mode
-untouched.
+``journal_mode = WAL`` rewrites the database header and is therefore a
+persistent mutation of the database file, so it is only performed by callers
+that already own writes to that file (the local brain).  Modules that the
+architecture treats as read-only -- the extractor, fixer, tracer and the
+verifier's scans -- pass ``read_only=True`` instead.  Such a connection is
+opened with a ``file:...?mode=ro`` URI, which means:
+
+* the database is opened read-only at the filesystem level, so a hive on a
+  read-only mount (or owned by another user) is readable rather than failing on
+  the first write attempt;
+* a missing database path raises ``sqlite3.OperationalError`` instead of
+  silently creating an empty database;
+* the journal mode, ``synchronous`` level and header of the file are left
+  untouched.  A database that is *already* in WAL mode still gives readers WAL
+  semantics, because the mode lives in the file header.
+
+Note that WAL necessarily creates ``-wal`` and ``-shm`` sidecar files next to
+the database; SQLite removes them when the last connection closes cleanly, so
+callers must close their connections (read-only or not) and must not copy only
+the main database file around while it is open.  A database that is already in
+WAL mode also needs a writable *directory* for its ``-shm`` file even for a
+reader, which is a SQLite limitation rather than something this helper can
+avoid.
 """
 
 from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+from urllib.parse import quote
 
 from worker_bee.diagnostics import get_logger
 
@@ -44,14 +59,22 @@ def connect(
     busy_timeout_ms: int = BUSY_TIMEOUT_MS,
     read_only: bool = False,
 ) -> sqlite3.Connection:
-    """Open *db_path* configured for concurrent multi-process access.
+    """Open *db_path* for concurrent multi-process access.
 
-    ``read_only`` opens the database without attempting the pragmas that
-    rewrite the database header, so a shared hive layer is only read and never
-    converted to WAL by a reader.  Readers of a database that is already in WAL
-    mode get the WAL semantics from the file header, so nothing is lost.
+    With ``read_only`` the database is opened through a ``mode=ro`` URI: the
+    file is not writable by this connection, a missing path is an error rather
+    than a newly created database, and the header (journal mode) is left alone.
+    Without it the connection is read-write and is converted to WAL.
     """
-    conn = sqlite3.connect(str(db_path), timeout=busy_timeout_ms / 1000)
+    timeout = busy_timeout_ms / 1000
+    if read_only:
+        # A query-parameter URI is the only way to ask SQLite for a genuinely
+        # read-only open; the path is percent-encoded so that a hive name with
+        # URI-significant characters still resolves.
+        uri = f"file:{quote(Path(db_path).absolute().as_posix())}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+    else:
+        conn = sqlite3.connect(str(db_path), timeout=timeout)
     configure(conn, busy_timeout_ms=busy_timeout_ms, read_only=read_only)
     return conn
 
@@ -67,10 +90,23 @@ def configure(
     if read_only:
         # No header changes for the shared hive: leave its journal mode alone.
         return conn
-    _apply_pragma(conn, "PRAGMA synchronous = NORMAL")
-    # Switching to WAL rewrites the database header, so it needs write access.
-    _apply_pragma(conn, "PRAGMA journal_mode = WAL")
+    # Convert to WAL first.  ``synchronous = NORMAL`` is only the recommended
+    # pairing with WAL; applying it to a database that stayed in rollback mode
+    # (because the conversion failed, e.g. a read-only file) would silently
+    # weaken durability, so it is skipped unless the conversion took effect.
+    if _enable_wal(conn):
+        _apply_pragma(conn, "PRAGMA synchronous = NORMAL")
     return conn
+
+
+def _enable_wal(conn: sqlite3.Connection) -> bool:
+    """Convert the database to WAL, reporting whether it is now in WAL mode."""
+    try:
+        row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+    except sqlite3.OperationalError as exc:
+        logger.debug("sqlite: PRAGMA journal_mode = WAL failed: %s", exc)
+        return False
+    return bool(row) and str(row[0]).lower() == "wal"
 
 
 def _apply_pragma(conn: sqlite3.Connection, statement: str) -> None:

@@ -933,13 +933,20 @@ class BeliefStore:
         self.local_path = local_path
         self.hive_path = hive_path
         if local_path:
+            # Only the writable local layer is created/migrated and converted
+            # to WAL.  The shared hive is never initialised or reconfigured
+            # here: it belongs to another writer (and may be read-only).
             self._ensure_db(local_path)
         if local_path and hive_path:
             self._check_id_conflicts()
 
     @staticmethod
     def _ensure_db(db_path: str) -> None:
-        """Initialize the database schema if it doesn't exist yet."""
+        """Initialize the database schema if it doesn't exist yet.
+
+        Only called for the writable local layer: the shared hive is neither
+        created nor reconfigured by this process.
+        """
         import os
         if not os.path.exists(db_path):
             from reasons.api import init_db
@@ -955,7 +962,12 @@ class BeliefStore:
     @staticmethod
     def _get_ids(db_path: str, *, read_only: bool = False) -> set[str]:
         import sqlite3
-        conn = sqlite_utils.connect(db_path, read_only=read_only)
+        try:
+            conn = sqlite_utils.connect(db_path, read_only=read_only)
+        except sqlite3.OperationalError:
+            # A read-only connection to a missing/unreadable hive cannot be
+            # opened, which is equivalent to "it has no beliefs of its own".
+            return set()
         try:
             return {r[0] for r in conn.execute("SELECT id FROM nodes").fetchall()}
         except sqlite3.OperationalError:

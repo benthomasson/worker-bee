@@ -225,7 +225,8 @@ def verify_unverified(
 
 def _find_unverified_gated(db_path: str) -> list[str]:
     """Find gated beliefs that haven't been verified yet."""
-    conn = sqlite_utils.connect(db_path)
+    # This scan only reads; writes go through _update_db / the reasons API.
+    conn = sqlite_utils.connect(db_path, read_only=True)
     conn.row_factory = sqlite3.Row
 
     rows = conn.execute("""
