@@ -216,7 +216,11 @@ def access_paths(
 
 
 def _find_gated(db_path: str) -> list[dict]:
-    """Find nodes that are IN but have an OUT antecedent."""
+    """Find unverified IN nodes that have an OUT antecedent.
+
+    Only nodes whose ``verified_at`` is NULL or empty are considered; a node
+    that has been verified is not reported even if an antecedent is OUT.
+    """
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     rows = conn.execute(FIND_GATED_SQL).fetchall()
@@ -225,8 +229,31 @@ def _find_gated(db_path: str) -> list[dict]:
     issues_by_node = {}
     out_names_by_node = {}
     for row in rows:
-        antecedents = json.loads(row["antecedents_json"])
+        try:
+            antecedents = json.loads(row["antecedents_json"])
+        except (json.JSONDecodeError, TypeError) as exc:
+            logger.warning(
+                "extract: skipping justification for node %s: antecedents_json is "
+                "not valid JSON (%s)",
+                row["node_id"],
+                exc,
+            )
+            continue
         if not isinstance(antecedents, list) or not antecedents:
+            logger.warning(
+                "extract: skipping justification for node %s: antecedents_json "
+                "decoded to %s, expected a non-empty list of node IDs",
+                row["node_id"],
+                type(antecedents).__name__,
+            )
+            continue
+        if not all(isinstance(antecedent, str) for antecedent in antecedents):
+            logger.warning(
+                "extract: skipping justification for node %s: antecedents_json "
+                "contains non-string node IDs %r",
+                row["node_id"],
+                antecedents,
+            )
             continue
 
         placeholders = ",".join("?" for _ in antecedents)
@@ -275,8 +302,30 @@ def _find_contradictions(db_path: str) -> list[dict]:
 
     issues = []
     for row in rows:
-        members = json.loads(row["nodes_json"])
+        try:
+            members = json.loads(row["nodes_json"])
+        except (json.JSONDecodeError, TypeError) as exc:
+            logger.warning(
+                "extract: skipping nogood %s: nodes_json is not valid JSON (%s)",
+                row["id"],
+                exc,
+            )
+            continue
         if not isinstance(members, list) or len(members) < 2:
+            logger.warning(
+                "extract: skipping nogood %s: nodes_json decoded to %s, expected a "
+                "list of at least two node IDs",
+                row["id"],
+                type(members).__name__,
+            )
+            continue
+        if not all(isinstance(member, str) for member in members):
+            logger.warning(
+                "extract: skipping nogood %s: nodes_json contains non-string "
+                "node IDs %r",
+                row["id"],
+                members,
+            )
             continue
 
         placeholders = ",".join("?" for _ in members)

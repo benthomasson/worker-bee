@@ -2,6 +2,7 @@
 
 import io
 import json
+import logging
 import sqlite3
 
 import pytest
@@ -334,11 +335,7 @@ def test_normalize_iso_rewrites_z_designator():
     assert _normalize_iso("2026-01-01T00:00:00Z") == "2026-01-01T00:00:00+00:00"
     assert _normalize_iso("2026-01-01T00:00:00+00:00") == "2026-01-01T00:00:00+00:00"
     assert _normalize_iso("2026-01-01T00:00:00") == "2026-01-01T00:00:00"
-    # Only the ISO 8601 uppercase designator is special-cased; behaviour for
-    # everything else matches datetime.fromisoformat on 3.11+.
     assert _normalize_iso("2026-01-01T00:00:00z") == "2026-01-01T00:00:00z"
-    # Non-string values pass through untouched so the parse step still raises
-    # the TypeError that _iso_to_ts already handles.
     assert _normalize_iso(None) is None
     assert _normalize_iso(1234) == 1234
 
@@ -364,7 +361,6 @@ def test_iso_to_ts_parses_z_suffix():
     assert _iso_to_ts("2026-01-01T00:00:00Z") > 0.0
     assert _iso_to_ts("2026-01-01T00:00:00") > 0.0
     assert _iso_to_ts("not-a-timestamp") == 0.0
-    # Non-string inputs must still be swallowed rather than raising.
     assert _iso_to_ts(None) == 0.0
     assert _iso_to_ts(1234) == 0.0
 
@@ -386,11 +382,34 @@ def test_extract_stale_handles_z_suffix_created_at(reasons_db, tmp_path):
     assert extract(reasons_db, types=["stale"]) == []
 
 
+@pytest.fixture
+def extractor_warnings():
+    """Collect WARNING records emitted by the extractor module logger."""
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Collect()
+    extractor_logger = logging.getLogger("worker_bee.extractor")
+    previous_level = extractor_logger.level
+    extractor_logger.setLevel(logging.WARNING)
+    extractor_logger.addHandler(handler)
+    try:
+        yield records
+    finally:
+        extractor_logger.removeHandler(handler)
+        extractor_logger.setLevel(previous_level)
+
+
 @pytest.mark.parametrize(
     "antecedents_json",
     [json.dumps({"node-b": "OUT"}), json.dumps("node-b"), json.dumps(3), json.dumps(None)],
 )
-def test_extract_gated_skips_non_list_antecedents(reasons_db, antecedents_json):
+def test_extract_gated_skips_non_list_antecedents(
+    reasons_db, antecedents_json, extractor_warnings
+):
     conn = sqlite3.connect(str(reasons_db))
     conn.execute(
         "INSERT INTO nodes (id, text, truth_value) VALUES (?, ?, ?)",
@@ -408,13 +427,20 @@ def test_extract_gated_skips_non_list_antecedents(reasons_db, antecedents_json):
     conn.close()
 
     assert extract(reasons_db, types=["gated"]) == []
+    assert any(
+        "antecedents_json" in record.getMessage()
+        for record in extractor_warnings
+        if record.levelno == logging.WARNING
+    )
 
 
 @pytest.mark.parametrize(
     "nodes_json",
     [json.dumps({"node-a": "IN", "node-b": "IN"}), json.dumps("node-a"), json.dumps(5), json.dumps(None)],
 )
-def test_extract_contradiction_skips_non_list_members(reasons_db, nodes_json):
+def test_extract_contradiction_skips_non_list_members(
+    reasons_db, nodes_json, extractor_warnings
+):
     conn = sqlite3.connect(str(reasons_db))
     conn.executemany(
         "INSERT INTO nodes (id, text, truth_value) VALUES (?, ?, ?)",
@@ -428,6 +454,127 @@ def test_extract_contradiction_skips_non_list_members(reasons_db, nodes_json):
     conn.close()
 
     assert extract(reasons_db, types=["contradiction"]) == []
+    assert any(
+        "nodes_json" in record.getMessage()
+        for record in extractor_warnings
+        if record.levelno == logging.WARNING
+    )
+
+
+@pytest.mark.parametrize(
+    "antecedents_json",
+    ['{"node-b":', '["node-b"', "not json", '{"node-b": "OUT"}'],
+)
+def test_extract_gated_skips_unparseable_antecedents(
+    reasons_db, antecedents_json, extractor_warnings
+):
+    conn = sqlite3.connect(str(reasons_db))
+    conn.execute(
+        "INSERT INTO nodes (id, text, truth_value) VALUES (?, ?, ?)",
+        ("node-a", "Node A", "IN"),
+    )
+    conn.execute(
+        "INSERT INTO nodes (id, text, truth_value) VALUES (?, ?, ?)",
+        ("node-b", "Node B", "OUT"),
+    )
+    conn.execute(
+        "INSERT INTO justifications (node_id, type, antecedents_json) VALUES (?, ?, ?)",
+        ("node-a", "SL", antecedents_json),
+    )
+    conn.commit()
+    conn.close()
+
+    assert extract(reasons_db, types=["gated"]) == []
+    assert any(
+        "antecedents_json" in record.getMessage()
+        for record in extractor_warnings
+        if record.levelno == logging.WARNING
+    )
+
+
+@pytest.mark.parametrize(
+    "nodes_json",
+    ['{"node-a":', '["node-a",', "not json", '{"node-a": "IN"}'],
+)
+def test_extract_contradiction_skips_unparseable_members(
+    reasons_db, nodes_json, extractor_warnings
+):
+    conn = sqlite3.connect(str(reasons_db))
+    conn.executemany(
+        "INSERT INTO nodes (id, text, truth_value) VALUES (?, ?, ?)",
+        [("node-a", "Yes", "IN"), ("node-b", "No", "IN")],
+    )
+    conn.execute(
+        "INSERT INTO nogoods (id, nodes_json) VALUES (?, ?)",
+        ("nogood-broken", nodes_json),
+    )
+    conn.commit()
+    conn.close()
+
+    assert extract(reasons_db, types=["contradiction"]) == []
+    assert any(
+        "nodes_json" in record.getMessage()
+        for record in extractor_warnings
+        if record.levelno == logging.WARNING
+    )
+
+
+@pytest.mark.parametrize(
+    "antecedents_json",
+    [json.dumps([{"id": "node-b"}]), json.dumps([1, 2]), json.dumps(["node-b", None])],
+)
+def test_extract_gated_skips_non_string_antecedents(
+    reasons_db, antecedents_json, extractor_warnings
+):
+    conn = sqlite3.connect(str(reasons_db))
+    conn.execute(
+        "INSERT INTO nodes (id, text, truth_value) VALUES (?, ?, ?)",
+        ("node-a", "Node A", "IN"),
+    )
+    conn.execute(
+        "INSERT INTO nodes (id, text, truth_value) VALUES (?, ?, ?)",
+        ("node-b", "Node B", "OUT"),
+    )
+    conn.execute(
+        "INSERT INTO justifications (node_id, type, antecedents_json) VALUES (?, ?, ?)",
+        ("node-a", "SL", antecedents_json),
+    )
+    conn.commit()
+    conn.close()
+
+    assert extract(reasons_db, types=["gated"]) == []
+    assert any(
+        "antecedents_json" in record.getMessage()
+        for record in extractor_warnings
+        if record.levelno == logging.WARNING
+    )
+
+
+@pytest.mark.parametrize(
+    "nodes_json",
+    [json.dumps([{"id": "node-a"}, {"id": "node-b"}]), json.dumps([1, 2]), json.dumps(["node-a", None])],
+)
+def test_extract_contradiction_skips_non_string_members(
+    reasons_db, nodes_json, extractor_warnings
+):
+    conn = sqlite3.connect(str(reasons_db))
+    conn.executemany(
+        "INSERT INTO nodes (id, text, truth_value) VALUES (?, ?, ?)",
+        [("node-a", "Yes", "IN"), ("node-b", "No", "IN")],
+    )
+    conn.execute(
+        "INSERT INTO nogoods (id, nodes_json) VALUES (?, ?)",
+        ("nogood-nonstring", nodes_json),
+    )
+    conn.commit()
+    conn.close()
+
+    assert extract(reasons_db, types=["contradiction"]) == []
+    assert any(
+        "nodes_json" in record.getMessage()
+        for record in extractor_warnings
+        if record.levelno == logging.WARNING
+    )
 
 
 def test_extract_type_filter(reasons_db):
