@@ -8,6 +8,8 @@ import logging
 import subprocess
 import sys
 
+from importlib import import_module
+
 import pytest
 
 from worker_bee.cli import main
@@ -64,12 +66,23 @@ def restore_workspace_root():
 
 @pytest.mark.parametrize("module_name", MODULES_WITH_LOGGING)
 def test_operational_modules_expose_a_logger(module_name):
-    # ``importorskip`` keeps this honest for modules guarded by optional
-    # dependencies (e.g. httpx for the MCP store).
+    # ``importorskip`` keeps environments that deliberately run without the
+    # optional extras from failing here; a module that must always import is
+    # covered strictly by ``test_llm_module_imports_without_optional_deps``.
     module = pytest.importorskip(f"worker_bee.{module_name}")
 
     assert isinstance(module.logger, logging.Logger)
     assert module.logger.name.startswith("worker_bee")
+
+
+def test_llm_module_imports_without_optional_deps():
+    # Regular import (not ``importorskip``): the llm module resolves every
+    # optional SDK through its optional-import helper, so a missing (or
+    # broken) optional dependency must never make this import fail.
+    llm = import_module("worker_bee.llm")
+
+    assert isinstance(llm.logger, logging.Logger)
+    assert llm.logger.name == "worker_bee.llm"
 
 
 def test_package_is_silent_by_default(capsys):
