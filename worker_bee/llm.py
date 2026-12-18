@@ -2,10 +2,13 @@
 
 Supports named models (claude, gemini), Claude submodels via
 'claude:<model>' syntax, ollama models via 'ollama:<model>',
-and API-based providers via 'api:<model>' and 'vertex:<model>'.
+OpenAI models via 'openai:<model>', and API-based providers via
+'api:<model>' and 'vertex:<model>'.
 
 CLI-based models pipe prompts to stdin and read responses from stdout.
-API-based models use LangChain adapters with optional Langfuse tracing.
+API-based models ('api:<model>', 'vertex:<model>') use LangChain adapters with
+optional Langfuse tracing. 'openai:<model>' models use the direct OpenAI
+Responses API instead, without LangChain or Langfuse.
 
 Cost tracking: CLI models use --output-format json to capture token
 counts and costs. Use get_cost_summary() to retrieve accumulated stats.
@@ -137,17 +140,23 @@ def _usage_value(usage, key):
     Providers expose usage through different shapes: plain dicts (CLI JSON
     envelopes, LangChain metadata) and SDK objects. Supporting both here keeps
     accounting from silently reading zero for one of the shapes.
+
+    A field holding ``None`` is reported as absent: optional SDK attributes
+    (e.g. Anthropic's ``cache_*_input_tokens``) exist on the model but are
+    ``None`` when unused, and that must not mark a fully measured call unknown.
     """
     if isinstance(usage, dict):
-        if key in usage:
-            return True, usage[key]
+        value = usage.get(key)
+    elif usage is None:
         return False, None
-    if usage is None:
+    else:
+        try:
+            value = getattr(usage, key)
+        except Exception:
+            return False, None
+    if value is None:
         return False, None
-    try:
-        return True, getattr(usage, key)
-    except Exception:
-        return False, None
+    return True, value
 
 
 def _first_token_count(usage, *keys):
@@ -179,21 +188,20 @@ def _usage_fields(usage):
 def _cache_input_tokens(usage):
     """Return cache token counts an Anthropic-style usage payload exposes.
 
-    Both the SDK objects (``cache_read_input_tokens``) and LangChain's
-    ``input_token_details`` nest these counts separately from ``input_tokens``,
-    so they must be added back or consumption is underreported.
+    Anthropic reports ``cache_creation_input_tokens`` and
+    ``cache_read_input_tokens`` separately from ``input_tokens`` (they are
+    disjoint counters), so they must be added back or consumption is
+    underreported.
+
+    LangChain's ``input_token_details`` is deliberately ignored: its contract
+    documents those values as a *breakdown* of ``input_tokens``, so adding them
+    would double count the cached prompt tokens.
     """
     values = []
     for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
         present, value = _usage_value(usage, key)
         if present:
             values.append(value)
-    _, details = _usage_value(usage, "input_token_details")
-    if details is not None:
-        for key in ("cache_creation", "cache_read"):
-            present, value = _usage_value(details, key)
-            if present:
-                values.append(value)
     return values
 
 
@@ -201,7 +209,9 @@ def _anthropic_usage(usage):
     """Return ``(input, output, usage_known)`` including Anthropic cache tokens.
 
     Anthropic reports cache reads/writes separately from ``input_tokens``;
-    ignoring them underreports consumption.
+    ignoring them underreports consumption. Absent (``None``) cache fields are
+    treated as unused rather than malformed, but a present-and-invalid cache
+    value marks the call unknown while preserving the base input count.
     """
     input_tokens, output_tokens = _usage_fields(usage)
     usage_known = _valid_token_count(input_tokens) and _valid_token_count(output_tokens)
@@ -233,8 +243,11 @@ def _langchain_usage(response):
     ]
     input_tokens = output_tokens = None
     for source in sources:
-        # Cache-token details live beside the prompt count in each source, so
-        # they must be folded in here rather than after source selection.
+        # Anthropic's raw ``usage`` payload (what langchain-anthropic puts under
+        # ``response_metadata``) reports cache counters disjointly from
+        # ``input_tokens``, so they are folded in per source. LangChain's
+        # ``usage_metadata.input_token_details`` is a breakdown of
+        # ``input_tokens`` and is intentionally not added again.
         source_input, source_output, _ = _anthropic_usage(source)
         if input_tokens is None and _valid_token_count(source_input):
             input_tokens = source_input
