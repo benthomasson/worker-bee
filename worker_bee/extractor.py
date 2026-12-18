@@ -18,6 +18,10 @@ def extract(db_path: str | Path, *, types: list[str] | None = None) -> list[dict
 
     Returns a list of issue dicts, each with: id, type, belief_id,
     belief_text, source_files, description.
+
+    ``types`` restricts extraction to a subset of ``gated``, ``contradiction``,
+    ``stale`` and ``unreviewed`` (default: all four).  Raises ``FileNotFoundError``
+    when the database path does not exist.  The database is only read.
     """
     db_path = Path(db_path)
     if not db_path.exists():
@@ -80,7 +84,11 @@ def filter_acceptance_gates(
     # Keep each query below SQLite's usual host-parameter limit.  This also
     # avoids making acceptance depend on a connection-specific limit.
     batch_size = 900
-    with sqlite_utils.connect(db_path) as conn:
+    # This is a read path: a read-only connection keeps the shared hive's
+    # journal mode intact.  ``sqlite3.Connection`` used as a context manager
+    # only wraps a transaction, so close it explicitly instead.
+    conn = sqlite_utils.connect(db_path, read_only=True)
+    try:
         id_list = list(ids)
         for start in range(0, len(id_list), batch_size):
             batch = id_list[start:start + batch_size]
@@ -95,6 +103,8 @@ def filter_acceptance_gates(
                 and (not require_reviewed or _valid_timestamp(row[2]))
                 and (not require_verified or _valid_timestamp(row[3]))
             )
+    finally:
+        conn.close()
 
     return [
         issue for index, issue in enumerate(issues)
@@ -104,8 +114,8 @@ def filter_acceptance_gates(
 
 
 def _find_gated(db_path: str) -> list[dict]:
-    """Find nodes that are IN but have an OUT antecedent."""
-    conn = sqlite_utils.connect(db_path)
+    """Find nodes that are IN, unverified, and have an OUT antecedent."""
+    conn = sqlite_utils.connect(db_path, read_only=True)
     conn.row_factory = sqlite3.Row
     rows = conn.execute("""
         SELECT j.node_id, j.antecedents_json, n.text, n.source
@@ -164,7 +174,7 @@ def _find_gated(db_path: str) -> list[dict]:
 
 def _find_contradictions(db_path: str) -> list[dict]:
     """Find nogoods where all member nodes are still IN."""
-    conn = sqlite_utils.connect(db_path)
+    conn = sqlite_utils.connect(db_path, read_only=True)
     conn.row_factory = sqlite3.Row
     rows = conn.execute("SELECT id, nodes_json FROM nogoods").fetchall()
 
@@ -196,7 +206,7 @@ def _find_contradictions(db_path: str) -> list[dict]:
 
 def _find_stale(db_path: str) -> list[dict]:
     """Find nodes whose source files may have changed since derivation."""
-    conn = sqlite_utils.connect(db_path)
+    conn = sqlite_utils.connect(db_path, read_only=True)
     conn.row_factory = sqlite3.Row
     rows = conn.execute("""
         SELECT id, text, source, source_hash, created_at
@@ -228,7 +238,7 @@ def _find_stale(db_path: str) -> list[dict]:
 
 def _find_unreviewed(db_path: str) -> list[dict]:
     """Find derived nodes that haven't been reviewed."""
-    conn = sqlite_utils.connect(db_path)
+    conn = sqlite_utils.connect(db_path, read_only=True)
     conn.row_factory = sqlite3.Row
     rows = conn.execute("""
         SELECT id, text, source

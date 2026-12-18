@@ -39,7 +39,8 @@ def trace_belief(
 ) -> TraceResult:
     """Look up a belief, read its source summary, and load referenced code files."""
     db_path = Path(db_path)
-    conn = sqlite_utils.connect(db_path)
+    # Tracing only reads: keep the shared database's journal mode untouched.
+    conn = sqlite_utils.connect(db_path, read_only=True)
     conn.row_factory = sqlite3.Row
 
     row = conn.execute(

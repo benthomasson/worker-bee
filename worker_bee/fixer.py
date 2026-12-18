@@ -102,7 +102,8 @@ def fix_belief(
 
 def _get_verify_result(db_path: str, belief_id: str) -> dict:
     """Look up the verify_result from node metadata."""
-    conn = sqlite_utils.connect(db_path)
+    # Read-only: this must not convert the database to WAL or create sidecars.
+    conn = sqlite_utils.connect(db_path, read_only=True)
     conn.row_factory = sqlite3.Row
     row = conn.execute(
         "SELECT metadata_json FROM nodes WHERE id = ?", (belief_id,),
