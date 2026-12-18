@@ -396,3 +396,51 @@ def test_langfuse_handler_is_cached_when_disabled(monkeypatch):
 
     assert llm._get_langfuse_handler() is None
     assert llm._langfuse_checked is True
+
+
+def test_langfuse_handler_constructor_failure_is_caught(monkeypatch):
+    calls = []
+
+    def make_handler():
+        calls.append(True)
+        raise RuntimeError("langfuse init failed")
+
+    monkeypatch.setattr(llm, "_HAS_LANGFUSE", True)
+    monkeypatch.setattr(llm, "LangfuseCallbackHandler", make_handler)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_handler", None)
+    monkeypatch.setattr(llm, "_langfuse_checked", False)
+
+    assert llm._get_langfuse_handler() is None
+    assert llm._langfuse_checked is True
+    # The failure is cached: the constructor is not retried.
+    assert llm._get_langfuse_handler() is None
+    assert len(calls) == 1
+
+
+def test_invoke_api_succeeds_when_langfuse_handler_construction_fails(monkeypatch):
+    def make_handler():
+        raise RuntimeError("langfuse init failed")
+
+    class FakeLLM:
+        def __init__(self, **kwargs):
+            pass
+
+        def invoke(self, prompt, config=None):
+            assert "callbacks" not in (config or {})
+            return SimpleNamespace(
+                content="ok",
+                response_metadata={},
+                usage_metadata={"input_tokens": 1, "output_tokens": 1},
+            )
+
+    monkeypatch.setattr(llm, "_HAS_LANGCHAIN_ANTHROPIC", True)
+    monkeypatch.setattr(llm, "ChatAnthropic", FakeLLM)
+    monkeypatch.setattr(llm, "_HAS_LANGFUSE", True)
+    monkeypatch.setattr(llm, "LangfuseCallbackHandler", make_handler)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_handler", None)
+    monkeypatch.setattr(llm, "_langfuse_checked", False)
+    monkeypatch.setattr(llm, "_record_cost", lambda *args, **kwargs: None)
+
+    assert llm._invoke_api("hello", "api:claude-sonnet", timeout=10) == "ok"

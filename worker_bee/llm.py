@@ -252,8 +252,15 @@ def _get_langfuse_handler():
         if _langfuse_checked:
             return _langfuse_handler
         if _HAS_LANGFUSE and os.environ.get("LANGFUSE_PUBLIC_KEY"):
-            _langfuse_handler = LangfuseCallbackHandler()
-            logger.info("Langfuse tracing enabled")
+            try:
+                _langfuse_handler = LangfuseCallbackHandler()
+                logger.info("Langfuse tracing enabled")
+            except Exception:
+                _langfuse_handler = None
+                logger.warning(
+                    "Langfuse tracing disabled (handler initialization failed)",
+                    exc_info=True,
+                )
         else:
             logger.debug("Langfuse tracing disabled (no public key or package)")
         _langfuse_checked = True
