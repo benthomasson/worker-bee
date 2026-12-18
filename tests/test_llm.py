@@ -543,6 +543,32 @@ def test_optional_import_surfaces_missing_attribute(monkeypatch):
         llm._optional_import("langchain_anthropic", "ChatAnthropic")
 
 
+def test_optional_import_normalizes_non_import_error_failure(monkeypatch):
+    # A broken install does not have to raise ImportError: a missing shared
+    # library raises OSError, a broken __init__ can raise anything at all.
+    def broken(name, package=None):
+        raise OSError("libfoo.so: cannot open shared object file")
+
+    monkeypatch.setattr(llm, "importlib", _fake_importlib(broken))
+
+    with pytest.raises(ImportError, match="is installed but failed to import") as error:
+        llm._optional_import("langchain_anthropic", "ChatAnthropic")
+    assert "libfoo.so" in str(error.value)
+    assert isinstance(error.value.__cause__, OSError)
+
+
+def test_optional_import_does_not_misread_internal_attribute_error(monkeypatch):
+    # An AttributeError raised *inside* the imported module must not be
+    # reported as "does not provide <attribute>".
+    def broken(name, package=None):
+        raise AttributeError("'NoneType' object has no attribute 'foo'")
+
+    monkeypatch.setattr(llm, "importlib", _fake_importlib(broken))
+
+    with pytest.raises(ImportError, match="is installed but failed to import"):
+        llm._optional_import("langchain_anthropic", "ChatAnthropic")
+
+
 def test_optional_import_or_warn_degrades_instead_of_breaking_import(monkeypatch, caplog):
     def broken(name, package=None):
         raise ImportError(
@@ -557,6 +583,26 @@ def test_optional_import_or_warn_degrades_instead_of_breaking_import(monkeypatch
     assert "optional dependency unavailable" in caplog.text
     # The cause is remembered so the use-time error can explain itself.
     assert "langchain_anthropic" in llm._optional_import_failures
+
+
+def test_optional_import_or_warn_degrades_on_non_import_error(monkeypatch, caplog):
+    # A broken install that raises something other than ImportError must also
+    # degrade instead of breaking `import worker_bee.llm`.
+    def broken(name, package=None):
+        raise RuntimeError("plugin initialisation failed")
+
+    monkeypatch.setattr(llm, "importlib", _fake_importlib(broken))
+    monkeypatch.setattr(llm, "_optional_import_failures", {})
+
+    with caplog.at_level("WARNING", logger="worker_bee.llm"):
+        assert (
+            llm._optional_import_or_warn("langchain_anthropic", "ChatAnthropic")
+            is None
+        )
+    assert "optional dependency unavailable" in caplog.text
+    recorded = llm._optional_import_failures["langchain_anthropic"]
+    assert isinstance(recorded, ImportError)
+    assert "plugin initialisation failed" in str(recorded)
 
 
 def test_absent_optional_dependency_fails_at_use_time_with_install_hint(monkeypatch):
@@ -616,6 +662,8 @@ def _run_import_worker_llm(
         text=True,
         env=env,
         cwd=str(Path(__file__).resolve().parents[1]),
+        # A misbehaving optional package must not hang the suite.
+        timeout=60,
     )
 
 
@@ -650,6 +698,22 @@ def test_import_succeeds_when_optional_package_is_installed_but_broken(tmp_path)
         "langchain_anthropic": (
             "raise ImportError(\"cannot import name 'Client' from 'anthropic'\","
             " name='anthropic')\n"
+        ),
+    }
+
+    result = _run_import_worker_llm(tmp_path, stubs)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False"
+
+
+def test_import_succeeds_when_optional_package_raises_non_import_error(tmp_path):
+    # A broken install may raise anything at import time (a missing shared
+    # library gives OSError, a misbehaving plugin gives RuntimeError).  That
+    # must disable the backend, not make worker_bee.llm unimportable.
+    stubs = {
+        "langchain_anthropic": (
+            "raise RuntimeError('plugin initialisation failed')\n"
         ),
     }
 

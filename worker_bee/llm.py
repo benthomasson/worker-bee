@@ -76,13 +76,13 @@ def _optional_import(module_name: str, attribute: str | None = None):
 
     A missing *optional* package is expected and mapped to ``None``.  Any other
     import failure (a missing transitive dependency, a missing submodule of an
-    installed package, a broken installation, an unnamed import error) is a
-    real configuration error, so it is re-raised with context instead of being
-    silently reported as "package not installed".
+    installed package, a broken installation that raises while importing, an
+    unnamed import error) is a real configuration error, so it is re-raised as
+    an ``ImportError`` with context instead of being silently reported as
+    "package not installed".
     """
     try:
         module = importlib.import_module(module_name)
-        return module if attribute is None else getattr(module, attribute)
     except ImportError as exc:
         missing = getattr(exc, "name", None)
         if isinstance(missing, str) and _is_absent_package(missing, module_name):
@@ -94,6 +94,20 @@ def _optional_import(module_name: str, attribute: str | None = None):
         if attribute is not None:
             detail += f" (needed: {attribute})"
         raise ImportError(f"{detail}: {exc}") from exc
+    except Exception as exc:
+        # A broken installation can raise anything at import time (RuntimeError,
+        # SyntaxError, OSError from a missing shared library, ...).  Importing
+        # the module must not blow up with that raw error; normalize it so the
+        # caller can treat every broken optional dependency the same way.
+        detail = f"{module_name} is installed but failed to import: {exc}"
+        if attribute is not None:
+            detail += f" (needed: {attribute})"
+        raise ImportError(detail) from exc
+
+    if attribute is None:
+        return module
+    try:
+        return getattr(module, attribute)
     except AttributeError as exc:
         raise ImportError(
             f"{module_name} does not provide {attribute!r}: {exc}"
@@ -109,15 +123,29 @@ def _optional_import_or_warn(module_name: str, attribute: str | None = None):
     These packages are only needed by one backend each (or, for ``langfuse``,
     only for telemetry), so a broken installation must not make
     ``worker_bee.llm`` -- and therefore every entry point -- unimportable.
-    The failure is logged, the capability flag for the affected backend is set
-    to "unavailable", and the underlying error is re-raised at use time by the
+    The failure is recorded and logged (the record may be dropped if logging is
+    not configured yet at import time, which is why the cause is kept for the
+    use-time error), the capability flag for the affected backend is set to
+    "unavailable", and the underlying error is re-raised at use time by the
     backend that needs the package (see :func:`_optional_dependency_error`).
+
+    Every exception is caught, not just ``ImportError``: a broken installation
+    may raise anything at import time (``RuntimeError``, ``SyntaxError``,
+    ``OSError`` for a missing shared library, ...).  Non-``ImportError``
+    failures are normalized into an ``ImportError`` so the recorded cause and
+    the use-time error look the same regardless of how the package broke.
     """
     try:
         return _optional_import(module_name, attribute)
-    except ImportError as exc:
-        _optional_import_failures[module_name] = exc
-        logger.warning("optional dependency unavailable: %s", exc)
+    except Exception as exc:
+        if isinstance(exc, ImportError):
+            error = exc
+        else:
+            error = ImportError(
+                f"{module_name} is installed but failed to import: {exc}"
+            )
+        _optional_import_failures[module_name] = error
+        logger.warning("optional dependency unavailable: %s", error)
         return None
 
 
