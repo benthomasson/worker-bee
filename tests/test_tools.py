@@ -1,3 +1,4 @@
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -209,7 +210,10 @@ def test_run_command_rejects_paths_outside_workspace(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="child Landlock is Linux-only")
-@pytest.mark.skipif(shutil.which("pytest") is None, reason="pytest binary not on PATH")
+@pytest.mark.skipif(
+    shutil.which("pytest") is None or not os.access(shutil.which("pytest") or "", os.X_OK),
+    reason="pytest binary not on PATH or not executable",
+)
 def test_run_command_child_is_confined_to_workspace(tmp_path):
     tools.set_workspace_root(tmp_path)
     outside = tmp_path.parent / "child-escape.txt"
