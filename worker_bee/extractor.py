@@ -16,8 +16,16 @@ logger = get_logger(__name__)
 def extract(db_path: str | Path, *, types: list[str] | None = None) -> list[dict]:
     """Query reasons.db for actionable issues.
 
+    ``types`` restricts which issue types are collected; an empty list (or
+    ``None``) falls back to all types (``gated``, ``contradiction``, ``stale``,
+    ``unreviewed``).
+
     Returns a list of issue dicts, each with: id, type, belief_id,
     belief_text, source_files, description.
+
+    Raises :class:`FileNotFoundError` when ``db_path`` does not exist and
+    :class:`worker_bee.schema.SchemaVersionError` when the database reports a
+    schema version this release cannot read.
     """
     db_path = Path(db_path)
     if not db_path.exists():

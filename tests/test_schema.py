@@ -85,6 +85,13 @@ def test_check_schema_version_does_not_create_missing_database(tmp_path):
     assert not db.exists()
 
 
+def test_check_schema_version_rejects_non_database_file(tmp_path):
+    db = tmp_path / "reasons.db"
+    db.write_text("this is not a sqlite database\n" * 100)
+    with pytest.raises(SchemaVersionError, match="not a readable SQLite database"):
+        check_schema_version(db)
+
+
 def test_check_schema_version_accepts_reasons_storage_database(tmp_path):
     from reasons.storage import Storage
 
@@ -92,6 +99,13 @@ def test_check_schema_version_accepts_reasons_storage_database(tmp_path):
     store = Storage(str(db))
     store.conn.close()
 
+    # Pin the assumption the whole guard rests on: ``reasons`` records a schema
+    # *tier* in network_meta, not its package version, so it reduces to the
+    # major component worker-bee supports.
+    with sqlite3.connect(str(db)) as conn:
+        reported = detect_schema_version(conn)
+    assert reported is not None
+    assert parse_schema_version(reported) == SCHEMA_VERSION
     assert check_schema_version(db) == SCHEMA_VERSION
 
 
@@ -133,3 +147,28 @@ def test_filter_acceptance_gates_rejects_unknown_schema_version(tmp_path):
     db = _make_db(tmp_path / "reasons.db", network_meta_version="999.0")
     with pytest.raises(SchemaVersionError):
         filter_acceptance_gates(db, [{"belief_id": "some-belief"}])
+
+
+def test_belief_store_readers_reject_unknown_schema_version(tmp_path):
+    from worker_bee.tools import BeliefStore
+
+    db = str(_make_db(tmp_path / "reasons.db", network_meta_version="999.0"))
+    # Build the store without _ensure_db so the guard itself is what fails.
+    store = BeliefStore.__new__(BeliefStore)
+    store.local_path = db
+    store.hive_path = db
+
+    with pytest.raises(SchemaVersionError):
+        store._get_ids(db)
+    with pytest.raises(SchemaVersionError):
+        store.id_exists_in_hive("some-belief")
+    with pytest.raises(SchemaVersionError):
+        store.id_exists_in_local("some-belief")
+
+
+def test_get_verify_result_rejects_unknown_schema_version(tmp_path):
+    from worker_bee.fixer import _get_verify_result
+
+    db = _make_db(tmp_path / "reasons.db", network_meta_version="999.0")
+    with pytest.raises(SchemaVersionError):
+        _get_verify_result(str(db), "some-belief")

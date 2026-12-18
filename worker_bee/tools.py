@@ -22,6 +22,7 @@ from pathlib import Path
 
 from worker_bee.workspace import get_workspace_root, set_workspace_root as _configure_workspace_root
 from worker_bee.diagnostics import get_logger
+from worker_bee.schema import check_schema_version
 
 logger = get_logger(__name__)
 
@@ -733,6 +734,7 @@ class BeliefStore:
     @staticmethod
     def _get_ids(db_path: str) -> set[str]:
         import sqlite3
+        check_schema_version(db_path)
         conn = sqlite3.connect(db_path)
         try:
             return {r[0] for r in conn.execute("SELECT id FROM nodes").fetchall()}
@@ -776,6 +778,7 @@ class BeliefStore:
         if not self.hive_path:
             return False
         import sqlite3
+        check_schema_version(self.hive_path)
         conn = sqlite3.connect(self.hive_path)
         row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
         conn.close()
@@ -785,6 +788,7 @@ class BeliefStore:
         if not self.local_path:
             return False
         import sqlite3
+        check_schema_version(self.local_path)
         conn = sqlite3.connect(self.local_path)
         row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
         conn.close()
