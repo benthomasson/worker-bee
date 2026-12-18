@@ -8,6 +8,8 @@ import logging
 import subprocess
 import sys
 
+from importlib import import_module
+
 import pytest
 
 from worker_bee.cli import main
@@ -64,9 +66,11 @@ def restore_workspace_root():
 
 @pytest.mark.parametrize("module_name", MODULES_WITH_LOGGING)
 def test_operational_modules_expose_a_logger(module_name):
-    # ``importorskip`` keeps this honest for modules guarded by optional
-    # dependencies (e.g. httpx for the MCP store).
-    module = pytest.importorskip(f"worker_bee.{module_name}")
+    # Regular import (not ``importorskip``) so a broken optional dependency
+    # fails the suite instead of silently turning this assertion into a skip.
+    # Every listed module imports without optional third-party packages:
+    # httpx (MCP store) and tiktoken are imported lazily.
+    module = import_module(f"worker_bee.{module_name}")
 
     assert isinstance(module.logger, logging.Logger)
     assert module.logger.name.startswith("worker_bee")

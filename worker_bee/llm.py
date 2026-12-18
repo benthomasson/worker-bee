@@ -1,11 +1,16 @@
 """Shared LLM invocation via CLI subprocesses and API providers.
 
 Supports named models (claude, gemini), Claude submodels via
-'claude:<model>' syntax, ollama models via 'ollama:<model>',
-and API-based providers via 'api:<model>' and 'vertex:<model>'.
+'claude:<model>' syntax, ollama models via 'ollama:<model>', OpenAI
+models via 'openai:<model>', and API-based providers via 'api:<model>'
+and 'vertex:<model>'.
 
 CLI-based models pipe prompts to stdin and read responses from stdout.
-API-based models use LangChain adapters with optional Langfuse tracing.
+Single-shot 'api:'/'vertex:' calls use the LangChain adapters
+(ChatAnthropic, ChatAnthropicVertex) with optional Langfuse tracing,
+'openai:' calls use the OpenAI SDK, and the tool-use chat loop goes
+through the native provider wrappers (_AnthropicProvider,
+_OllamaProvider, _OpenAIProvider).
 
 Cost tracking: CLI models use --output-format json to capture token
 counts and costs. Use get_cost_summary() to retrieve accumulated stats.
@@ -30,25 +35,62 @@ from worker_bee.diagnostics import get_logger
 logger = get_logger(__name__)
 
 
+def _package_is_installed(module_name: str) -> bool:
+    """Return whether ``module_name``'s own top-level package is installed.
+
+    A package that is installed but fails to import counts as installed: only
+    a failure naming the package itself means it is absent.
+    """
+    top_level = module_name.split(".", 1)[0]
+    try:
+        importlib.import_module(top_level)
+    except ImportError as exc:
+        return getattr(exc, "name", None) != top_level
+    except Exception:
+        return True
+    return True
+
+
+def _is_absent_package(missing: str, module_name: str) -> bool:
+    """Decide whether the failed import means the optional package is absent.
+
+    ``missing`` is the ``ImportError.name``.  A missing *submodule* of an
+    importable package (``langfuse.langchain`` on langfuse 2.x,
+    ``langchain_google_vertexai.model_garden`` on an older release) is a
+    version mismatch, not an absent package, so it is reported as an error.
+    """
+    if missing != module_name and not module_name.startswith(missing + "."):
+        # The failure names something unrelated (e.g. a transitive dependency).
+        return False
+    if "." not in missing and missing == module_name:
+        # The optional top-level package itself does not exist.
+        return True
+    # A dotted name may be an optional submodule rather than the package:
+    # probe the top-level package before calling the dependency "absent".
+    top_level = module_name.split(".", 1)[0]
+    return not _package_is_installed(top_level)
+
+
 def _optional_import(module_name: str, attribute: str | None = None):
     """Import an optional dependency, returning None only if it is absent.
 
     A missing *optional* package is expected and mapped to ``None``.  Any other
-    import failure (a missing transitive dependency, a version mismatch, a
-    broken installation) is a real configuration error, so it is re-raised with
-    context instead of being silently reported as "package not installed".
+    import failure (a missing transitive dependency, a missing submodule of an
+    installed package, a broken installation, an unnamed import error) is a
+    real configuration error, so it is re-raised with context instead of being
+    silently reported as "package not installed".
     """
     try:
         module = importlib.import_module(module_name)
         return module if attribute is None else getattr(module, attribute)
     except ImportError as exc:
         missing = getattr(exc, "name", None)
-        if isinstance(missing, str) and (
-            missing == module_name or module_name.startswith(missing + ".")
-        ):
+        if isinstance(missing, str) and _is_absent_package(missing, module_name):
             # The optional package itself is not installed.
             return None
         detail = f"{module_name} is installed but failed to import"
+        if isinstance(missing, str) and missing != module_name:
+            detail += f" (unavailable: {missing})"
         if attribute is not None:
             detail += f" (needed: {attribute})"
         raise ImportError(f"{detail}: {exc}") from exc
@@ -58,20 +100,56 @@ def _optional_import(module_name: str, attribute: str | None = None):
         ) from exc
 
 
-ChatAnthropic = _optional_import("langchain_anthropic", "ChatAnthropic")
+_optional_import_failures: dict[str, ImportError] = {}
+
+
+def _optional_import_or_warn(module_name: str, attribute: str | None = None):
+    """Import an optional dependency without breaking the module import.
+
+    These packages are only needed by one backend each (or, for ``langfuse``,
+    only for telemetry), so a broken installation must not make
+    ``worker_bee.llm`` -- and therefore every entry point -- unimportable.
+    The failure is logged, the capability flag for the affected backend is set
+    to "unavailable", and the underlying error is re-raised at use time by the
+    backend that needs the package (see :func:`_optional_dependency_error`).
+    """
+    try:
+        return _optional_import(module_name, attribute)
+    except ImportError as exc:
+        _optional_import_failures[module_name] = exc
+        logger.warning("optional dependency unavailable: %s", exc)
+        return None
+
+
+def _optional_dependency_error(module_name: str, message: str) -> ImportError:
+    """Build the use-time error for a backend whose dependency is unavailable.
+
+    A genuinely absent package reports the install hint.  A package that is
+    installed but broken keeps that detail, so the operator does not chase a
+    ``pip install`` that is already satisfied.
+    """
+    failure = _optional_import_failures.get(module_name)
+    if failure is None:
+        return ImportError(message)
+    return ImportError(
+        f"{message} (the installed package failed to import: {failure})"
+    )
+
+
+ChatAnthropic = _optional_import_or_warn("langchain_anthropic", "ChatAnthropic")
 _HAS_LANGCHAIN_ANTHROPIC = ChatAnthropic is not None
 
-ChatAnthropicVertex = _optional_import(
+ChatAnthropicVertex = _optional_import_or_warn(
     "langchain_google_vertexai.model_garden", "ChatAnthropicVertex"
 )
 _HAS_LANGCHAIN_VERTEX = ChatAnthropicVertex is not None
 
-LangfuseCallbackHandler = _optional_import(
+LangfuseCallbackHandler = _optional_import_or_warn(
     "langfuse.langchain", "CallbackHandler"
 )
 _HAS_LANGFUSE = LangfuseCallbackHandler is not None
 
-_openai_mod = _optional_import("openai")
+_openai_mod = _optional_import_or_warn("openai")
 _HAS_OPENAI = _openai_mod is not None
 
 
@@ -331,16 +409,18 @@ def _invoke_api(prompt: str, model: str, timeout: int = 300) -> str:
     try:
         if prefix == "api":
             if not _HAS_LANGCHAIN_ANTHROPIC:
-                raise ImportError(
+                raise _optional_dependency_error(
+                    "langchain_anthropic",
                     "langchain-anthropic is required for api: models. "
-                    "Install with: pip install langchain-anthropic"
+                    "Install with: pip install langchain-anthropic",
                 )
             llm = ChatAnthropic(model=name, timeout=float(timeout))
         elif prefix == "vertex":
             if not _HAS_LANGCHAIN_VERTEX:
-                raise ImportError(
+                raise _optional_dependency_error(
+                    "langchain_google_vertexai.model_garden",
                     "langchain-google-vertexai is required for vertex: models. "
-                    "Install with: pip install langchain-google-vertexai"
+                    "Install with: pip install langchain-google-vertexai",
                 )
             project = os.environ.get("GOOGLE_CLOUD_PROJECT")
             if not project:
@@ -458,9 +538,10 @@ def _invoke_openai(prompt: str, model: str, timeout: int = 300) -> str:
     """Invoke an OpenAI model via the Responses API."""
     if not _HAS_OPENAI:
         _record_failed_call(model)
-        raise ImportError(
+        raise _optional_dependency_error(
+            "openai",
             "openai is required for openai: models. "
-            "Install with: pip install openai"
+            "Install with: pip install openai",
         )
     openai_model = model.split(":", 1)[1]
     try:
@@ -880,9 +961,10 @@ class _OpenAIProvider:
     def __init__(self, model):
         self.model = model
         if not _HAS_OPENAI:
-            raise ImportError(
+            raise _optional_dependency_error(
+                "openai",
                 "openai is required for openai: models. "
-                "Install with: pip install openai"
+                "Install with: pip install openai",
             )
         self.client = _openai_mod.OpenAI()
 
