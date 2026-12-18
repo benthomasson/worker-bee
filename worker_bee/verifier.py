@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from worker_bee.tracer import trace_belief
+from worker_bee.tools import DEFAULT_MAX_READ_LINES
 from worker_bee.diagnostics import get_logger
 
 logger = get_logger(__name__)
@@ -62,9 +63,10 @@ READ_ONLY_TOOLS = [
     {
         "name": "read_file",
         "description": (
-            "Read the contents of a file. The complete file is returned. For "
-            "very large files, use offset and limit to read a specific line "
-            "range."
+            "Read the contents of a file. By default the complete file is "
+            f"returned, up to a {DEFAULT_MAX_READ_LINES}-line safety cap. For "
+            "very large files, use offset and limit to page through a specific "
+            "line range."
         ),
         "input_schema": {
             "type": "object",
@@ -79,7 +81,11 @@ READ_ONLY_TOOLS = [
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of lines to read (default: no limit)",
+                    "description": (
+                        f"Maximum number of lines to read (default: "
+                        f"{DEFAULT_MAX_READ_LINES}-line safety cap; must be a "
+                        f"positive integer)"
+                    ),
                 },
             },
             "required": ["path"],

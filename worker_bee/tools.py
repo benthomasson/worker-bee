@@ -26,13 +26,21 @@ from worker_bee.diagnostics import get_logger
 logger = get_logger(__name__)
 
 
+# Safety cap for read_file when the caller does not pass an explicit ``limit``.
+# Without it a single read of a multi-megabyte file would dump an unbounded
+# amount of text into the agent loop's context window.  It is only a default:
+# callers page past it with ``offset`` or override it with an explicit ``limit``.
+DEFAULT_MAX_READ_LINES = 2000
+
+
 TOOLS = [
     {
         "name": "read_file",
         "description": (
-            "Read the contents of a file. The complete file is returned. For "
-            "very large files, use offset and limit to read a specific line "
-            "range."
+            "Read the contents of a file. By default the complete file is "
+            f"returned, up to a {DEFAULT_MAX_READ_LINES}-line safety cap. For "
+            "very large files, use offset and limit to page through a specific "
+            "line range."
         ),
         "input_schema": {
             "type": "object",
@@ -47,7 +55,11 @@ TOOLS = [
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of lines to read (default: no limit)",
+                    "description": (
+                        f"Maximum number of lines to read (default: "
+                        f"{DEFAULT_MAX_READ_LINES}-line safety cap; must be a "
+                        f"positive integer)"
+                    ),
                 },
             },
             "required": ["path"],
@@ -896,11 +908,13 @@ class NoteStore:
 
 
 class BeliefStore:
-    """Configuration for the layered belief store: local brain over hive.
+    """Configuration for the layered belief databases.
 
-    The class holds the layer paths and the ID-conflict/presence helpers; the
-    tool functions read the union of both layers and write to the local layer
-    only. ID conflicts between layers are errors — no silent shadowing.
+    Holds the local (brain) and hive database paths and answers path and
+    existence/conflict questions about them. It performs no reads or writes
+    itself: the local layer accepts writes, the hive layer is read-only, and
+    callers target one or the other using the paths exposed here. ID conflicts
+    between the layers are rejected at construction — no silent shadowing.
     """
 
     def __init__(self, local_path: str | None = None, hive_path: str | None = None):
@@ -1644,6 +1658,10 @@ def _delete_note(name: str) -> str:
 
 
 def _read_file(path, offset=None, limit=None):
+    # ``limit=0`` used to fall back to the (former) default window; treat any
+    # non-positive limit as caller error instead of silently meaning "no limit".
+    if limit is not None and limit <= 0:
+        return f"Error reading file: limit must be a positive integer (got {limit})"
     try:
         path = _workspace_path(path)
         with _open_file_for_read(path) as f:
@@ -1653,9 +1671,11 @@ def _read_file(path, offset=None, limit=None):
 
     total = len(lines)
     start = max(0, (offset or 1) - 1)
-    # No implicit cap: the whole file is returned unless the caller asks for a
-    # smaller window with ``limit``.
-    max_lines = limit if limit else total
+    # An explicit ``limit`` windows the read; otherwise the whole file is
+    # returned, bounded only by the default safety cap so a very large file
+    # cannot dump an unbounded amount of text into the agent loop.
+    capped = limit is None
+    max_lines = DEFAULT_MAX_READ_LINES if capped else limit
 
     selected = lines[start:start + max_lines]
     numbered = []
@@ -1670,6 +1690,11 @@ def _read_file(path, offset=None, limit=None):
             f"Use offset={start + len(selected) + 1} to continue reading. "
             f"Total: {total} lines.)"
         )
+        if capped:
+            result += (
+                f"\n(Default safety cap reached at {DEFAULT_MAX_READ_LINES} lines "
+                f"per read. Pass an explicit limit to read more at once.)"
+            )
 
     return result
 
