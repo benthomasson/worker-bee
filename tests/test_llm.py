@@ -1,8 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Lock
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import os
+import logging
 import socket
 import subprocess
 import sys
@@ -750,3 +751,552 @@ def test_broken_optional_dependency_still_fails_loudly_at_use_time(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "pip install langchain-anthropic" in result.stdout
     assert "failed to import" in result.stdout
+
+
+class FakeGeneration:
+    def __init__(self):
+        self.updates = []
+
+    def update(self, **kwargs):
+        self.updates.append(kwargs)
+
+
+class FakeLangfuseClient:
+    """Minimal Langfuse v3-style client recording generations."""
+
+    def __init__(self):
+        self.generations = []
+
+    def start_as_current_generation(self, **kwargs):
+        generation = FakeGeneration()
+        generation.kwargs = kwargs
+        self.generations.append(generation)
+
+        class Scope:
+            def __enter__(self_inner):
+                return generation
+
+            def __exit__(self_inner, *args):
+                return False
+
+        return Scope()
+
+
+def _enable_fake_langfuse(monkeypatch, client):
+    """Point the Langfuse SDK import and enablement gate at a fake client."""
+    module = ModuleType("langfuse")
+    module.Langfuse = lambda: client
+    monkeypatch.setitem(sys.modules, "langfuse", module)
+    monkeypatch.setattr(llm, "_HAS_LANGFUSE", True)
+    monkeypatch.setattr(llm, "LangfuseCallbackHandler", lambda: object())
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_handler", None)
+    monkeypatch.setattr(llm, "_langfuse_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client_warned", False)
+    monkeypatch.setattr(llm, "_langfuse_client_retry_after", 0.0)
+
+
+def test_cli_invocation_is_traced_to_langfuse(monkeypatch):
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    class Result:
+        returncode = 0
+        stdout = '{"result": "ok", "usage": {"input_tokens": 2, "output_tokens": 3}}'
+        stderr = ""
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    assert llm.invoke_model("hello", "claude") == "ok"
+
+    assert len(client.generations) == 1
+    generation = client.generations[0]
+    assert generation.kwargs["input"] == "hello"
+    assert generation.kwargs["model"] == "claude"
+    assert generation.updates[-1]["output"] == "ok"
+    assert generation.updates[-1]["usage_details"] == {"input": 2, "output": 3}
+
+
+def test_cli_failure_is_traced_to_langfuse(monkeypatch):
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    class Result:
+        returncode = 1
+        stdout = ""
+        stderr = "boom"
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    with pytest.raises(RuntimeError, match="boom"):
+        llm.invoke_model("hello", "claude")
+
+    assert len(client.generations) == 1
+    assert client.generations[0].updates[-1]["level"] == "ERROR"
+
+
+def test_ollama_invocation_is_traced_to_langfuse(monkeypatch):
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"response":"ok","prompt_eval_count":4,"eval_count":5}'
+
+    monkeypatch.setattr(
+        llm.urllib.request, "urlopen", lambda request, timeout: FakeResponse()
+    )
+
+    assert llm.invoke_model("hello", "ollama:test") == "ok"
+
+    assert len(client.generations) == 1
+    generation = client.generations[0]
+    assert generation.updates[-1]["output"] == "ok"
+    assert generation.updates[-1]["usage_details"] == {"input": 4, "output": 5}
+
+
+def test_cli_tracing_failure_does_not_break_invocation(monkeypatch):
+    class ExplodingClient:
+        def start_as_current_generation(self, **kwargs):
+            raise RuntimeError("langfuse down")
+
+    _enable_fake_langfuse(monkeypatch, ExplodingClient())
+
+    class Result:
+        returncode = 0
+        stdout = '{"result": "ok"}'
+        stderr = ""
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    assert llm.invoke_model("hello", "claude") == "ok"
+
+
+def test_cli_tracing_supports_langfuse_v2_client(monkeypatch):
+    ended = []
+
+    class FakeV2Generation:
+        def end(self, **kwargs):
+            ended.append(kwargs)
+
+    class FakeV2Client:
+        def trace(self, **kwargs):
+            return SimpleNamespace(generation=lambda **kwargs: FakeV2Generation())
+
+    _enable_fake_langfuse(monkeypatch, FakeV2Client())
+
+    class Result:
+        returncode = 0
+        stdout = '{"result": "ok", "usage": {"input_tokens": 1, "output_tokens": 2}}'
+        stderr = ""
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    assert llm.invoke_model("hello", "claude") == "ok"
+    assert ended[-1]["output"] == "ok"
+
+
+def test_cli_invocation_skips_tracing_without_langfuse(monkeypatch):
+    monkeypatch.setattr(llm, "_HAS_LANGFUSE", False)
+    monkeypatch.setattr(llm, "_langfuse_handler", None)
+    monkeypatch.setattr(llm, "_langfuse_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+
+    class Result:
+        returncode = 0
+        stdout = '{"result": "ok"}'
+        stderr = ""
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    assert llm.invoke_model("hello", "claude") == "ok"
+    assert llm._get_langfuse_client() is None
+
+
+def test_cli_tracing_works_without_langchain_callback_handler(monkeypatch):
+    """A CLI-only install (langfuse SDK but no langfuse.langchain) still traces."""
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+    # Simulate `from langfuse.langchain import CallbackHandler` failing.
+    monkeypatch.setattr(llm, "_HAS_LANGFUSE", False)
+    monkeypatch.setattr(llm, "LangfuseCallbackHandler", None)
+
+    class Result:
+        returncode = 0
+        stdout = '{"result": "ok", "usage": {"input_tokens": 6, "output_tokens": 7}}'
+        stderr = ""
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    assert llm.invoke_model("hello", "claude") == "ok"
+    # The callback handler stays disabled, but the SDK client does not.
+    assert llm._get_langfuse_handler() is None
+    assert len(client.generations) == 1
+    assert client.generations[0].updates[-1]["usage_details"] == {
+        "input": 6,
+        "output": 7,
+    }
+
+
+def test_langfuse_client_prefers_shared_sdk_client(monkeypatch):
+    """Tracing reuses the SDK's shared client instead of a second Langfuse()."""
+    module = ModuleType("langfuse")
+    shared = FakeLangfuseClient()
+    constructed = []
+
+    module.get_client = lambda: shared
+    module.Langfuse = lambda: constructed.append(object())
+    monkeypatch.setitem(sys.modules, "langfuse", module)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+
+    assert llm._get_langfuse_client() is shared
+    assert constructed == []
+
+
+def test_langfuse_client_falls_back_to_langfuse_constructor(monkeypatch):
+    """Langfuse v2 has no get_client(); the constructor is the fallback."""
+    module = ModuleType("langfuse")
+    client = FakeLangfuseClient()
+    module.Langfuse = lambda: client
+    monkeypatch.setitem(sys.modules, "langfuse", module)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+
+    assert llm._get_langfuse_client() is client
+
+
+def test_langfuse_client_falls_back_when_shared_client_uninitialized(monkeypatch):
+    """get_client() raising (uninitialized v3 singleton) still traces."""
+
+    def uninitialized():
+        raise RuntimeError("client not initialized")
+
+    client = FakeLangfuseClient()
+    module = ModuleType("langfuse")
+    module.get_client = uninitialized
+    module.Langfuse = lambda: client
+    monkeypatch.setitem(sys.modules, "langfuse", module)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+
+    assert llm._get_langfuse_client() is client
+
+
+def test_langfuse_client_construction_failure_is_not_cached(monkeypatch):
+    """A transient SDK failure must not disable tracing for the process."""
+    client = FakeLangfuseClient()
+    attempts = []
+
+    def build():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("transient network failure")
+        return client
+
+    module = ModuleType("langfuse")
+    module.Langfuse = build
+    monkeypatch.setitem(sys.modules, "langfuse", module)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client_warned", False)
+    monkeypatch.setattr(llm, "_langfuse_client_retry_after", 0.0)
+
+    assert llm._get_langfuse_client() is None
+    assert llm._langfuse_client_checked is False
+
+    # Once the retry cooldown elapses the next call retries and succeeds
+    # rather than staying disabled for the process lifetime.
+    monkeypatch.setattr(llm, "_langfuse_client_retry_after", 0.0)
+    assert llm._get_langfuse_client() is client
+    assert llm._langfuse_client_checked is True
+    assert len(attempts) == 2
+
+
+def test_langfuse_client_failure_backs_off_before_retrying(monkeypatch):
+    """A persistent construction failure must not be retried on every call."""
+    attempts = []
+
+    def build():
+        attempts.append(1)
+        raise RuntimeError("still down")
+
+    module = ModuleType("langfuse")
+    module.Langfuse = build
+    monkeypatch.setitem(sys.modules, "langfuse", module)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client_warned", False)
+    monkeypatch.setattr(llm, "_langfuse_client_retry_after", 0.0)
+
+    assert llm._get_langfuse_client() is None
+    assert len(attempts) == 1
+    assert llm._langfuse_client_retry_after > 0
+
+    # Within the cooldown no construction is attempted.
+    for _ in range(3):
+        assert llm._get_langfuse_client() is None
+    assert len(attempts) == 1
+    assert llm._langfuse_client_checked is False
+
+
+def test_langfuse_client_broken_sdk_import_is_cached_as_disabled(
+    monkeypatch, caplog
+):
+    """A non-ImportError from `import langfuse` must not escape or repeat."""
+    import builtins
+
+    original_import = builtins.__import__
+
+    def broken_import(name, *args, **kwargs):
+        if name == "langfuse":
+            raise RuntimeError("broken install")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "langfuse", raising=False)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client_warned", False)
+    monkeypatch.setattr(llm, "_langfuse_client_retry_after", 0.0)
+    monkeypatch.setattr(builtins, "__import__", broken_import)
+
+    with caplog.at_level(logging.WARNING, logger="worker_bee.llm"):
+        assert llm._get_langfuse_client() is None
+
+    assert llm._langfuse_client_checked is True
+    assert llm._langfuse_client is None
+    assert any(
+        "langfuse SDK unavailable" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_langfuse_client_failure_warns_only_once(monkeypatch, caplog):
+    """Repeated transient failures must not flood the logs."""
+
+    def build():
+        raise RuntimeError("still down")
+
+    module = ModuleType("langfuse")
+    module.Langfuse = build
+    monkeypatch.setitem(sys.modules, "langfuse", module)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client_warned", False)
+
+    with caplog.at_level(logging.WARNING, logger="worker_bee.llm"):
+        for _ in range(3):
+            # Clear the retry cooldown so each call really re-attempts
+            # construction and the warn-once logic is what suppresses output.
+            monkeypatch.setattr(llm, "_langfuse_client_retry_after", 0.0)
+            assert llm._get_langfuse_client() is None
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.WARNING
+        and "Langfuse client unavailable" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+def test_langfuse_client_missing_public_key_is_cached_as_disabled(monkeypatch):
+    """Without a public key the gate is definitive, so the miss is cached."""
+    module = ModuleType("langfuse")
+    module.Langfuse = lambda: FakeLangfuseClient()
+    monkeypatch.setitem(sys.modules, "langfuse", module)
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+
+    assert llm._get_langfuse_client() is None
+    assert llm._langfuse_client_checked is True
+
+
+def test_langfuse_client_missing_sdk_is_cached_as_disabled(monkeypatch):
+    """A missing langfuse package disables tracing once, not per call."""
+    monkeypatch.setitem(sys.modules, "langfuse", None)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public-key")
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+
+    assert llm._get_langfuse_client() is None
+    assert llm._langfuse_client_checked is True
+
+
+def test_unknown_usage_is_not_reported_as_measured_zero(monkeypatch):
+    """Failed CLI calls must not be traced as 0/0 measured tokens."""
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    class Result:
+        returncode = 1
+        stdout = ""
+        stderr = "boom"
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+
+    with pytest.raises(RuntimeError, match="boom"):
+        llm.invoke_model("hello", "claude")
+
+    assert client.generations[0].updates[-1]["usage_details"] is None
+
+
+def test_error_trace_does_not_reuse_stale_usage(monkeypatch):
+    """A failed call must not report usage recorded by an earlier call."""
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    # Simulate a prior successful call having left known usage in context.
+    llm._record_cost("claude", 5, 6, 0.0)
+
+    llm._trace_cli_call(
+        "claude", "hello", error=RuntimeError("boom"), usage_known=False
+    )
+
+    assert client.generations[-1].updates[-1]["usage_details"] is None
+    assert client.generations[-1].updates[-1]["level"] == "ERROR"
+
+
+def test_cli_tracing_reports_provider_metadata(monkeypatch):
+    """Ollama traces are labelled as ollama, CLI subprocesses as cli."""
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    class Result:
+        returncode = 0
+        stdout = '{"result": "ok"}'
+        stderr = ""
+
+    monkeypatch.setattr(llm, "resolve_model_cmd", lambda model: ["claude"])
+    monkeypatch.setattr(llm.shutil, "which", lambda binary: "/usr/bin/claude")
+    monkeypatch.setattr(llm.subprocess, "run", lambda *a, **k: Result())
+    assert llm.invoke_model("hello", "claude") == "ok"
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"response":"ok","prompt_eval_count":1,"eval_count":2}'
+
+    monkeypatch.setattr(
+        llm.urllib.request, "urlopen", lambda request, timeout: FakeResponse()
+    )
+    assert llm.invoke_model("hello", "ollama:test") == "ok"
+
+    assert client.generations[0].kwargs["metadata"]["provider"] == "cli"
+    assert client.generations[1].kwargs["metadata"]["provider"] == "ollama"
+
+
+def test_openai_invocation_is_traced_to_langfuse(monkeypatch):
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    response = SimpleNamespace(
+        output=[SimpleNamespace(
+            type="message",
+            content=[SimpleNamespace(text="ok")],
+        )],
+        usage=SimpleNamespace(input_tokens=8, output_tokens=9),
+    )
+    monkeypatch.setattr(llm, "_HAS_OPENAI", True)
+    monkeypatch.setattr(
+        llm,
+        "_openai_mod",
+        SimpleNamespace(
+            OpenAI=lambda: SimpleNamespace(
+                responses=SimpleNamespace(create=lambda **kw: response)
+            )
+        ),
+    )
+
+    assert llm.invoke_model("hello", "openai:gpt-test") == "ok"
+
+    assert len(client.generations) == 1
+    generation = client.generations[0]
+    assert generation.kwargs["metadata"]["provider"] == "openai"
+    assert generation.updates[-1]["output"] == "ok"
+    assert generation.updates[-1]["usage_details"] == {"input": 8, "output": 9}
+
+
+def test_openai_failure_is_traced_to_langfuse(monkeypatch):
+    client = FakeLangfuseClient()
+    _enable_fake_langfuse(monkeypatch, client)
+
+    def create(**kwargs):
+        raise ValueError("bad request")
+
+    monkeypatch.setattr(llm, "_HAS_OPENAI", True)
+    monkeypatch.setattr(
+        llm,
+        "_openai_mod",
+        SimpleNamespace(
+            OpenAI=lambda: SimpleNamespace(
+                responses=SimpleNamespace(create=create)
+            )
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="bad request"):
+        llm.invoke_model("hello", "openai:gpt-test")
+
+    assert len(client.generations) == 1
+    assert client.generations[0].updates[-1]["level"] == "ERROR"
+    assert client.generations[0].updates[-1]["usage_details"] is None
+
+
+def test_langfuse_env_and_caches_are_isolated_between_tests(monkeypatch):
+    """Ambient Langfuse configuration must not leak into model-invoking tests.
+
+    The autouse fixture in tests/conftest.py neutralizes ``LANGFUSE_PUBLIC_KEY``
+    and resets the module-level caches, so a developer or CI machine with
+    Langfuse installed and configured cannot emit real network traces.
+    """
+    assert "LANGFUSE_PUBLIC_KEY" not in os.environ
+    assert llm._langfuse_handler is None
+    assert llm._langfuse_checked is False
+    assert llm._langfuse_client is None
+    assert llm._langfuse_client_checked is False
+    assert llm._langfuse_client_warned is False
+
+    # The SDK client is gated only on the public key, not on the handler.
+    monkeypatch.setattr(llm, "_HAS_LANGFUSE", True)
+    monkeypatch.setattr(llm, "LangfuseCallbackHandler", lambda: object())
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+    assert llm._get_langfuse_client() is None
+

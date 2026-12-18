@@ -1,8 +1,16 @@
-"""Shared fixtures for the test suite."""
+"""Shared pytest fixtures.
+
+Langfuse tracing is best-effort and enabled by ambient environment variables.
+Tests that exercise model invocation must never construct a real Langfuse
+client or emit network traces, so the tracing gates are neutralized for every
+test and restored afterwards.
+"""
 
 import sqlite3
 
 import pytest
+
+import worker_bee.llm as llm
 
 
 @pytest.fixture
@@ -48,3 +56,16 @@ def reasons_db(tmp_path):
     """)
     conn.close()
     return db_path
+
+
+@pytest.fixture(autouse=True)
+def _isolate_langfuse(monkeypatch):
+    """Keep Langfuse disabled unless a test explicitly enables it."""
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.setattr(llm, "_langfuse_handler", None)
+    monkeypatch.setattr(llm, "_langfuse_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client", None)
+    monkeypatch.setattr(llm, "_langfuse_client_checked", False)
+    monkeypatch.setattr(llm, "_langfuse_client_warned", False)
+    monkeypatch.setattr(llm, "_langfuse_client_retry_after", 0.0)
+    yield
