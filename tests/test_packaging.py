@@ -76,6 +76,23 @@ def _pinned_version(requirement: str) -> str:
     return version
 
 
+def _requirement_floor(requirement: str) -> tuple[int, ...]:
+    """Return the minimum version declared by a ``setuptools>=X.Y`` requirement.
+
+    Deliberately tolerant of extras (``setuptools[core]>=77.0``) and of further
+    specifiers (``setuptools>=77.0,<80``), since only the floor matters here.
+    """
+    match = re.search(r">=\s*(\d+(?:\.\d+)*)", requirement)
+    assert match is not None, f"{requirement} declares no minimum version"
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def _is_setuptools_requirement(requirement: str) -> bool:
+    """True when ``requirement`` constrains the setuptools distribution."""
+    pattern = r"setuptools\s*(\[[^\]]*\])?\s*([<>=!~;].*)?$"
+    return re.match(pattern, requirement.strip()) is not None
+
+
 def _setuptools_version() -> tuple[int, ...] | None:
     try:
         import setuptools
@@ -149,6 +166,10 @@ def build_tree(tmp_path_factory) -> Path:
     for entry in BUILD_INPUTS:
         source = ROOT / entry
         target = tree / entry
+        # Optional inputs (``tests``/``scripts``) only exist to prove they are
+        # excluded, so a repo layout change must not break the build fixtures.
+        if not source.exists():
+            continue
         if source.is_dir():
             shutil.copytree(
                 source, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
@@ -202,10 +223,9 @@ def test_build_system_allows_the_declared_license_metadata():
     (setuptools_requirement,) = [
         requirement
         for requirement in _pyproject()["build-system"]["requires"]
-        if requirement.partition(">=")[0].strip() == "setuptools"
+        if _is_setuptools_requirement(requirement)
     ]
-    (minimum,) = setuptools_requirement.split(">=")[1:]
-    assert tuple(int(part) for part in minimum.split(".")) >= MINIMUM_SETUPTOOLS
+    assert _requirement_floor(setuptools_requirement) >= MINIMUM_SETUPTOOLS
 
 
 def test_test_extra_can_build_a_wheel_on_the_declared_python_floor():
@@ -248,16 +268,24 @@ def test_wheel_build_leaves_the_repository_untouched(built_wheel):
 def test_wheel_declares_ftl_reasons_as_an_install_time_requirement(built_wheel):
     """The installer resolves ftl-reasons itself, so it is a normal requirement."""
     requirement = _declared_requirement("ftl-reasons")
+    name, _, pinned = requirement.partition("==")
     requirements = [
         line
         for line in built_wheel.metadata().splitlines()
         if line.startswith("Requires-Dist: ftl-reasons")
     ]
 
-    assert requirements == [f"Requires-Dist: {requirement}"]
+    # Not an exact string match against the pyproject spelling: setuptools is
+    # free to normalise the requirement, and a marker may be appended later.
+    assert requirements, "the wheel metadata declares no ftl-reasons requirement"
+    (declared,) = requirements
+    assert re.fullmatch(
+        rf"Requires-Dist: {re.escape(name)}(\s*==\s*{re.escape(pinned)}|{re.escape(pinned)}).*",
+        declared,
+    ), declared
     # A direct reference would mean pip needs the sibling checkout to install.
-    assert " @ " not in requirements[0]
-    assert "file://" not in requirements[0]
+    assert " @ " not in declared
+    assert "file://" not in declared
 
 
 def test_wheel_metadata_contains_provider_extra_requirements(build_tree, tmp_path):
@@ -274,6 +302,32 @@ def test_wheel_metadata_contains_provider_extra_requirements(build_tree, tmp_pat
     assert 'Requires-Dist: langchain-anthropic>=0.3; extra == "api"' in metadata
     assert 'Requires-Dist: langchain-google-vertexai>=2.0; extra == "vertex"' in metadata
     assert 'Requires-Dist: langfuse>=2.0; extra == "langfuse"' in metadata
+
+
+def test_wheel_pin_is_resolvable_without_network_access(built_wheel):
+    """Hermetic half of the deployability check: the pin must be index-shaped.
+
+    ``test_wheel_is_resolvable_from_an_index`` proves the pin really exists on a
+    live index, but it is opt-in.  This runs by default and still catches the
+    regressions that make a wheel uninstallable (a path/URL reference or a
+    sibling-only source override).
+    """
+    requirement = _declared_requirement("ftl-reasons")
+    # A concrete release: no ranges, no wildcards, no direct references.
+    _pinned_version(requirement)
+    assert " @ " not in requirement
+    assert "://" not in requirement
+    assert "file:" not in requirement
+    assert "sources" not in _pyproject().get("tool", {}).get("uv", {})
+
+    declared = [
+        line
+        for line in built_wheel.metadata().splitlines()
+        if line.startswith("Requires-Dist: ftl-reasons")
+    ]
+    assert len(declared) == 1
+    assert " @ " not in declared[0]
+    assert "://" not in declared[0]
 
 
 @requires_network
