@@ -8,6 +8,20 @@ from unittest.mock import patch
 import pytest
 
 from worker_bee.cli import main
+from worker_bee.diagnostics import LOG_FILE_ENV, LOG_LEVEL_ENV
+
+
+@pytest.fixture(autouse=True)
+def isolate_logging_env(monkeypatch):
+    """A developer's log env vars must not leak into stderr assertions.
+
+    The process-boundary tests spawn ``python -m worker_bee.cli`` (and the
+    installed console script), which inherit ``os.environ``: a globally set
+    ``WORKER_BEE_LOG_LEVEL`` would add tracebacks to stderr and break the
+    terse-error contract these tests assert.
+    """
+    monkeypatch.delenv(LOG_LEVEL_ENV, raising=False)
+    monkeypatch.delenv(LOG_FILE_ENV, raising=False)
 
 
 def test_no_command_prints_help_and_succeeds(capsys):

@@ -4,7 +4,7 @@ import argparse
 import logging
 import sys
 
-from worker_bee.diagnostics import configure_logging, get_logger
+from worker_bee.diagnostics import configure_logging, get_logger, resolve_level
 
 # Use an explicit name: with ``python -m worker_bee.cli`` this module runs as
 # ``__main__``, and the package's silent-by-default handler would not apply to
@@ -22,13 +22,16 @@ def _main(argv: list[str] | None = None) -> int:
         "--log-level",
         default=None,
         metavar="LEVEL",
-        help="Enable diagnostic logging at LEVEL (DEBUG, INFO, WARNING, ERROR)",
+        type=_log_level,
+        help="Enable diagnostic logging at LEVEL (DEBUG, INFO, WARNING, ERROR); "
+             "a global flag, so it goes before the subcommand",
     )
     parser.add_argument(
         "--log-file",
         default=None,
         metavar="FILE",
-        help="Write diagnostic log records to FILE instead of stderr",
+        help="Write diagnostic log records to FILE instead of stderr "
+             "(global flag, so it goes before the subcommand)",
     )
 
     subparsers = parser.add_subparsers(dest="command")
@@ -404,6 +407,18 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
+def _log_level(value: str) -> str:
+    """Validate ``--log-level`` at parse time so bad input is a usage error."""
+    try:
+        resolve_level(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"unknown log level: {value!r} "
+            "(expected DEBUG, INFO, WARNING, or ERROR)"
+        ) from None
+    return value
+
+
 def _configure_diagnostics(args) -> None:
     """Enable module logging when --log-level/--log-file asks for it."""
     level = configure_logging(
@@ -419,7 +434,12 @@ def _configure_diagnostics(args) -> None:
 
 
 def _maybe_configure_mcp(args) -> None:
-    """Configure MCP belief store if --mcp was passed."""
+    """Configure the MCP belief store when ``--mcp`` was passed.
+
+    Non-local URLs also need an auth token, taken from ``--mcp-token`` or the
+    ``REASONS_MCP_TOKEN`` environment variable; when neither is present this
+    raises ``RuntimeError`` (localhost servers are exempt).
+    """
     mcp_url = getattr(args, "mcp", None)
     if not mcp_url:
         return

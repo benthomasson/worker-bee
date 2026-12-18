@@ -125,11 +125,10 @@ def dispatch(
     _acquire_rate_limit(model)
     reset_last_usage()
     logger.debug("dispatch: model=%s timeout=%s prompt_chars=%d", model, timeout, len(prompt))
-    try:
-        text = invoke_model(prompt, model=model, timeout=timeout)
-    except Exception:
-        logger.exception("dispatch failed: model=%s", model)
-        raise
+    # No try/except here: exceptions from llm.py propagate unchanged.  Callers
+    # that retry (``dispatch_batch``) log the failure traceback once, at the
+    # point where they give up, instead of per attempt.
+    text = invoke_model(prompt, model=model, timeout=timeout)
     usage = get_last_usage()
     logger.info(
         "dispatch complete: model=%s prompt_tokens=%s completion_tokens=%s",
@@ -215,7 +214,11 @@ def dispatch_batch(
                     attempt + 1, retries + 1, type(exc).__name__, exc,
                 )
         logger.error(
-            "dispatch_batch giving up: %s: %s", type(last_error).__name__, last_error
+            "dispatch_batch giving up: %s: %s",
+            type(last_error).__name__, last_error,
+            # Keep the traceback, but only once: per-attempt warnings stay
+            # terse because retried failures are a routine condition.
+            exc_info=last_error,
         )
         return issue, Response(
             text="",

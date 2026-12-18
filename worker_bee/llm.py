@@ -2,7 +2,9 @@
 
 Supports named models (claude, gemini), Claude submodels via
 'claude:<model>' syntax, ollama models via 'ollama:<model>',
-and API-based providers via 'api:<model>' and 'vertex:<model>'.
+and API-based providers via 'api:<model>', 'vertex:<model>', and
+'openai:<model>' (OpenAI Responses API, see ``_invoke_openai`` for
+single-shot prompts and ``_OpenAIProvider`` for tool-use chat).
 
 CLI-based models pipe prompts to stdin and read responses from stdout.
 API-based models use LangChain adapters with optional Langfuse tracing.

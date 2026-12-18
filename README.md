@@ -142,14 +142,21 @@ The `openai:` provider uses the Responses API (not Chat Completions) to support 
 | `--brain` | fix, edit, prompt, chat | Path to local brain reasons.db (read/write, layered over --db) |
 | `--truncate-chars` | fix, edit, prompt, chat | Truncate assistant output to N chars on stderr |
 | `--no-questions` | chat | Disable the ask_user_question tool |
-| `--log-level` | all | Enable diagnostic logging at LEVEL (DEBUG, INFO, WARNING, ERROR) |
-| `--log-file` | all | Write diagnostic log records to FILE instead of stderr |
+| `--log-level` | global | Enable diagnostic logging at LEVEL (DEBUG, INFO, WARNING, ERROR) |
+| `--log-file` | global | Write diagnostic log records to FILE instead of stderr |
+
+The two logging flags belong to the top-level parser, so they must come
+*before* the subcommand: `worker-bee --log-level debug extract db`, not
+`worker-bee extract db --log-level debug`.
 
 ## Logging
 
-Every module reports through the standard `logging` module under the
-`worker_bee` logger. Logging is silent unless you opt in, so the normal
-operator-facing stdout/stderr output is unchanged:
+Module logs go through the standard `logging` module under the `worker_bee`
+logger. Operational modules (cli, editor, dispatcher, pipeline, reviewer,
+verifier, fixer, tracer, summarizer, chat, tools, llm, …) emit records; a few
+small helpers such as `tokens`, `workspace`, and `prompter` do not. Logging is
+silent unless you opt in, so the normal operator-facing stdout/stderr output is
+unchanged:
 
 ```
 worker-bee --log-level debug extract path/to/reasons.db

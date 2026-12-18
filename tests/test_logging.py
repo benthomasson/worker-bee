@@ -188,6 +188,17 @@ def test_cli_help_documents_logging_flags(capsys):
     assert "--log-file" in output
 
 
+def test_cli_unknown_log_level_is_a_usage_error(capsys):
+    """A bad ``--log-level`` is an argument error (exit 2), not an operation."""
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--log-level", "verbose", "extract", "brain.db"])
+
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert "unknown log level" in captured.err
+    assert "Traceback" not in captured.err
+
+
 def test_dispatch_logs_completion_and_usage(monkeypatch):
     import io
 
@@ -210,7 +221,21 @@ def test_dispatch_logs_completion_and_usage(monkeypatch):
     assert "completion_tokens=6" in written
 
 
-def test_dispatch_logs_failure_with_traceback(monkeypatch):
+def test_dispatch_propagates_failure_unchanged(monkeypatch):
+    """``dispatch`` adds no try/except: the provider error reaches the caller."""
+    from worker_bee import dispatcher
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(dispatcher, "invoke_model", boom)
+
+    with pytest.raises(RuntimeError, match="provider down"):
+        dispatcher.dispatch("hello", model="fake:model")
+
+
+def test_dispatch_batch_logs_one_traceback_when_giving_up(monkeypatch):
+    """Retried failures log terse per-attempt warnings and one traceback."""
     import io
 
     from worker_bee import dispatcher
@@ -222,12 +247,19 @@ def test_dispatch_logs_failure_with_traceback(monkeypatch):
     stream = io.StringIO()
     configure_logging("INFO", stream=stream)
 
-    with pytest.raises(RuntimeError, match="provider down"):
-        dispatcher.dispatch("hello", model="fake:model")
+    results = dispatcher.dispatch_batch(
+        [({"belief_id": "b-one"}, "a prompt")], model="fake:model", retries=2,
+    )
 
+    assert results[0][1].error == "RuntimeError: provider down"
     written = stream.getvalue()
-    assert "dispatch failed" in written
-    assert "Traceback" in written
+    # One warning per attempt, all without a traceback ...
+    assert written.count("attempt 1/3 failed") == 1
+    assert written.count("attempt 2/3 failed") == 1
+    assert written.count("attempt 3/3 failed") == 1
+    # ... and exactly one traceback, attached to the give-up record.
+    assert written.count("Traceback") == 1
+    assert "giving up" in written
 
 
 def test_extractor_logs_missing_database(tmp_path):
@@ -249,6 +281,10 @@ def test_edit_session_records_lifecycle(tmp_path, monkeypatch):
 
     from worker_bee import editor
     from worker_bee.llm import ChatResponse, TextBlock
+
+    # ``run_edit_loop`` points the process-wide notes store at its default path;
+    # keep that inside tmp_path so the test cannot write into the repository.
+    monkeypatch.chdir(tmp_path)
 
     monkeypatch.setattr(
         editor, "dispatch_chat",

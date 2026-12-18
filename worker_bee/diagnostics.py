@@ -62,7 +62,7 @@ def configure_logging(
     if not level_setting and not destination:
         return None
 
-    resolved_level = _resolve_level(level_setting) if level_setting else DEFAULT_LEVEL
+    resolved_level = resolve_level(level_setting) if level_setting else DEFAULT_LEVEL
 
     for handler in list(_PACKAGE_LOGGER.handlers):
         if isinstance(handler, logging.NullHandler):
@@ -95,8 +95,12 @@ def reset_logging() -> None:
     _PACKAGE_LOGGER.setLevel(logging.NOTSET)
 
 
-def _resolve_level(level: str | int) -> int:
-    """Translate a level name (e.g. ``"debug"``) into its numeric value."""
+def resolve_level(level: str | int) -> int:
+    """Translate a level name (e.g. ``"debug"``) into its numeric value.
+
+    Raises ``ValueError`` for names the logging module does not recognise, which
+    lets callers such as the CLI reject a bad ``--log-level`` early.
+    """
     if isinstance(level, int) and not isinstance(level, bool):
         return level
     if isinstance(level, str):

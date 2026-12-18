@@ -1232,7 +1232,11 @@ def _validate_schema_value(value: object, schema: dict, field: str) -> str | Non
 
 
 def _validate_tool_input(name: str, tool_input: object) -> str | None:
-    """Return a concise validation error, or ``None`` for valid input."""
+    """Return a concise validation error, or ``None`` when there is none.
+
+    ``None`` also means "nothing to check": a tool name without a schema is
+    passed through unvalidated, so unknown tools reach the registry unchecked.
+    """
     schema = _tool_schemas().get(name)
     if schema is None:
         return None
