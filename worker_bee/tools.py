@@ -20,6 +20,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from worker_bee import sqlite_utils
 from worker_bee.workspace import get_workspace_root, set_workspace_root as _configure_workspace_root
 from worker_bee.diagnostics import get_logger
 
@@ -932,13 +933,20 @@ class BeliefStore:
         self.local_path = local_path
         self.hive_path = hive_path
         if local_path:
+            # Only the writable local layer is created/migrated and converted
+            # to WAL.  The shared hive is never initialised or reconfigured
+            # here: it belongs to another writer (and may be read-only).
             self._ensure_db(local_path)
         if local_path and hive_path:
             self._check_id_conflicts()
 
     @staticmethod
     def _ensure_db(db_path: str) -> None:
-        """Initialize the database schema if it doesn't exist yet."""
+        """Initialize the database schema if it doesn't exist yet.
+
+        Only called for the writable local layer: the shared hive is neither
+        created nor reconfigured by this process.
+        """
         import os
         if not os.path.exists(db_path):
             from reasons.api import init_db
@@ -947,11 +955,23 @@ class BeliefStore:
             from reasons.storage import Storage
             store = Storage(db_path)
             store.close()
+        # WAL is a property of the database file, so configuring it once here
+        # also covers the connections the reasons API opens for writes.
+        sqlite_utils.connect(db_path).close()
 
     @staticmethod
-    def _get_ids(db_path: str) -> set[str]:
+    def _get_ids(db_path: str, *, read_only: bool = False) -> set[str]:
         import sqlite3
-        conn = sqlite3.connect(db_path)
+        try:
+            conn = sqlite_utils.connect(db_path, read_only=read_only)
+        except sqlite3.OperationalError:
+            if not read_only:
+                # A writable layer that cannot be opened is a configuration
+                # error: report it rather than silently reporting "no beliefs".
+                raise
+            # A read-only connection to a missing/unreadable hive cannot be
+            # opened, which is equivalent to "it has no beliefs of its own".
+            return set()
         try:
             return {r[0] for r in conn.execute("SELECT id FROM nodes").fetchall()}
         except sqlite3.OperationalError:
@@ -961,7 +981,9 @@ class BeliefStore:
 
     def _check_id_conflicts(self):
         local_ids = self._get_ids(self.local_path) if self.local_path else set()
-        hive_ids = self._get_ids(self.hive_path) if self.hive_path else set()
+        hive_ids = (
+            self._get_ids(self.hive_path, read_only=True) if self.hive_path else set()
+        )
         overlap = local_ids & hive_ids
         if overlap:
             raise ValueError(f"Belief ID conflict between local and hive: {overlap}")
@@ -993,19 +1015,23 @@ class BeliefStore:
     def id_exists_in_hive(self, belief_id: str) -> bool:
         if not self.hive_path:
             return False
-        import sqlite3
-        conn = sqlite3.connect(self.hive_path)
-        row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
-        conn.close()
+        conn = sqlite_utils.connect(self.hive_path, read_only=True)
+        try:
+            row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
+        finally:
+            conn.close()
         return row is not None
 
     def id_exists_in_local(self, belief_id: str) -> bool:
         if not self.local_path:
             return False
-        import sqlite3
-        conn = sqlite3.connect(self.local_path)
-        row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
-        conn.close()
+        # Existence is a read: do not re-run the WAL configuration pragmas (and
+        # rewrite the header) on every check.
+        conn = sqlite_utils.connect(self.local_path, read_only=True)
+        try:
+            row = conn.execute("SELECT 1 FROM nodes WHERE id = ?", (belief_id,)).fetchone()
+        finally:
+            conn.close()
         return row is not None
 
 

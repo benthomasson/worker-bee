@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from worker_bee import sqlite_utils
 from worker_bee.tracer import trace_belief
 from worker_bee.tools import DEFAULT_MAX_READ_LINES
 from worker_bee.diagnostics import get_logger
@@ -224,7 +225,8 @@ def verify_unverified(
 
 def _find_unverified_gated(db_path: str) -> list[str]:
     """Find gated beliefs that haven't been verified yet."""
-    conn = sqlite3.connect(db_path)
+    # This scan only reads; writes go through _update_db / the reasons API.
+    conn = sqlite_utils.connect(db_path, read_only=True)
     conn.row_factory = sqlite3.Row
 
     rows = conn.execute("""
