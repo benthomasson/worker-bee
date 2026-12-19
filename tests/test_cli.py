@@ -55,7 +55,7 @@ def test_verify_batch_forwards_retract_option(argv, expected):
     (["--verbose", "-v", "chat"], "worker_bee.chat.run_chat"),
 ])
 def test_verbose_is_a_global_option_forwarded_to_every_command(argv, target):
-    with patch(target) as command:
+    with patch(target) as command, patch("worker_bee.tools.get_edited_files", return_value=["f.py"]):
         assert main(argv) == 0
     assert command.call_args.kwargs["verbose"] is True
 
@@ -77,7 +77,7 @@ def test_verbose_defaults_to_false(argv):
         "prompt": "worker_bee.editor.run_edit_loop",
         "chat": "worker_bee.chat.run_chat",
     }[argv[0]]
-    with patch(target) as command:
+    with patch(target) as command, patch("worker_bee.tools.get_edited_files", return_value=["f.py"]):
         assert main(argv) == 0
     assert command.call_args.kwargs["verbose"] is False
 
@@ -105,7 +105,7 @@ def test_verbose_is_registered_once_on_the_top_level_parser(capsys):
     (["chat", "--verbose"], "worker_bee.chat.run_chat"),
 ])
 def test_trailing_verbose_is_still_accepted_before_and_after_the_subcommand(argv, target):
-    with patch(target) as command:
+    with patch(target) as command, patch("worker_bee.tools.get_edited_files", return_value=["f.py"]):
         assert main(argv) == 0
     assert command.call_args.kwargs["verbose"] is True
 
@@ -130,7 +130,7 @@ def test_verbose_note_is_not_printed_for_commands_that_honor_it(capsys):
 
 
 def test_verbose_after_double_dash_stays_positional():
-    with patch("worker_bee.editor.run_edit_loop") as command:
+    with patch("worker_bee.editor.run_edit_loop") as command, patch("worker_bee.tools.get_edited_files", return_value=["f.py"]):
         assert main(["prompt", "--", "--verbose"]) == 0
     assert command.call_args.args[0] == "--verbose"
     assert command.call_args.kwargs["verbose"] is False
@@ -311,7 +311,7 @@ def test_completed_edit_sessions_return_status_zero(argv, target):
     session = EditSession(task="task", model="ollama:qwen3.8:27b",
                           turns_used=3, completed=True)
 
-    with patch(target, return_value=session):
+    with patch(target, return_value=session), patch("worker_bee.tools.get_edited_files", return_value=["f.py"]):
         assert main(argv) == 0
 
 
